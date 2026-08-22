@@ -69,7 +69,12 @@ router.post('/generate', uploadArtifact, async (req, res) => {
       // Uploading super.img directly used to reach Syft unchecked and come back as a near-empty
       // SBOM — indistinguishable from a genuinely clean artifact. The local-path branch below has
       // always detected this; the upload branch did not.
-      if (isAndroidImageFile(file.path)) {
+      // Rebuild the probe target from the constant uploadDir + basename, the same way the
+      // cleanup path below does. multer already generates this name, so the value is not
+      // attacker-controlled — but reconstructing it keeps the confinement provable rather than
+      // argued, which is what the `js/path-injection` rule (correctly) asks for.
+      const uploadedPath = path.join(uploadDir, path.basename(file.path))
+      if (isAndroidImageFile(uploadedPath)) {
         res.json({
           success: false,
           error:
