@@ -23,7 +23,7 @@ the new assertions red. Nothing here is marked fixed on the strength of a passin
 | -------------- | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | SEC-1          | **Fixed**     | `assertRegistryImageRef` rejects filesystem schemes and leading `-`. Re-ran both original exploits against the rebuilt server: `dir:<host path>` and `--help` are now refused |
 | SEC-2          | **Fixed**     | Empty and implausibly-shrunk catalogs refused. Mutation-checked: disabling the guards turns the two new assertions red                                                        |
-| SEC-3          | Open (LOW)    | Defence-in-depth only; not reproducible as a file write with GNU tar 1.35 or bsdtar                                                                                           |
+| SEC-3          | **Fixed**     | Traversal refusals are now detected across the whole of tar stderr and logged as SECURITY even under `tolerateErrors`; prevention was already handled by tar itself           |
 | PROD-1         | **Fixed**     | `restoreBackup` verifies the file and requires `valid`. Two tests that encoded the defect were rewritten                                                                      |
 | PROD-2         | Open (HIGH)   | Needs a decision, not a patch — wire the offline queue into the mutating paths, or delete it. See below                                                                       |
 | PROD-3         | **Fixed**     | Badge chain now distinguishes a declared CPE from an auto-selected estimate; mutation-checked                                                                                 |
@@ -32,7 +32,7 @@ the new assertions red. Nothing here is marked fixed on the strength of a passin
 | PROD-6         | **Fixed**     | CSAF and OpenVEX are refused explicitly instead of parsing to an empty statement list; 4 mutation-checked tests                                                               |
 | PROD-7         | **Fixed**     | Critical/High protection moved from configuration into a code invariant; mutation-checked                                                                                     |
 | PROD-8         | Open (LOW)    | `--max-gaps` remains opt-in; needs a product call on the default                                                                                                              |
-| PROD-9         | Open (LOW)    | Android-image detection still only on the `localPath` branch                                                                                                                  |
+| PROD-9         | **Fixed**     | `isAndroidImageFile` detects sparse/super/boot by magic bytes (not filename) and the upload branch refuses with unpacking guidance                                            |
 | PROD-10        | **Fixed**     | Requirement corrected, not the code — FR-17 said "most restrictive" where SPDX `OR` means least                                                                               |
 | DOC-1 … DOC-12 | **Fixed**     | All twelve; DOC-10/DOC-12 resolved as one defect (the FR-23 row, not the summary count)                                                                                       |
 

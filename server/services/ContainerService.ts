@@ -14,6 +14,35 @@ import type { ContainerRuntime, ContainerPackage } from '../types/container.js'
 
 const execFileAsync = promisify(execFile)
 
+/**
+ * Patterns both GNU tar and bsdtar use when they REFUSE a member whose path escapes the
+ * destination — `../` components or an absolute path.
+ */
+const TAR_TRAVERSAL_PATTERNS = [/contains '..'/i, /Removing leading/i, /Skipping to next header/i, /Path traversal/i]
+
+/**
+ * Surface a hostile archive member instead of losing it in the noise.
+ *
+ * Container layers are attacker-supplied (any registry image), and layer extraction runs with
+ * `tolerateErrors: true` because a Linux rootfs produces one stderr line per symlink Windows
+ * cannot create. That tolerance previously swallowed path-traversal refusals too, and the log
+ * line it did emit kept only the FIRST line of stderr — so a `../../` member rejected on line 500
+ * left no trace at all.
+ *
+ * Both tar implementations we run against already block the traversal (verified: GNU tar 1.35
+ * refuses `../../escaped.txt` outright), so this is detection, not prevention — the point is that
+ * a malicious image should be visible rather than silently tolerated.
+ */
+function reportTarPathTraversal(tarPath: string, stderr: string): void {
+  const offending = stderr.split('\n').filter((line) => TAR_TRAVERSAL_PATTERNS.some((pattern) => pattern.test(line)))
+  if (offending.length === 0) return
+  console.error(
+    `[ContainerService] SECURITY: ${path.basename(tarPath)} contains ${offending.length} archive ` +
+      `member(s) whose path escapes the extraction directory; tar refused them. ` +
+      `First: ${offending[0].trim()}`,
+  )
+}
+
 // Timeout for CLI commands (5 minutes)
 const COMMAND_TIMEOUT = 300_000
 
@@ -458,6 +487,7 @@ export class ContainerService {
       })
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error)
+      reportTarPathTraversal(tarPath, message)
       if (options?.tolerateErrors) {
         console.warn(
           `[ContainerService] tar reported errors extracting ${path.basename(tarPath)} (continuing): ${

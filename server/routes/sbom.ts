@@ -15,7 +15,12 @@ import * as path from 'node:path'
 import type { Request, Response, NextFunction } from 'express'
 import { SyftService, SyftError } from '../services/SyftService.js'
 import type { SyftSource } from '../services/SyftService.js'
-import { AndroidImageService, AndroidImageError, isAndroidImageDir } from '../services/AndroidImageService.js'
+import {
+  AndroidImageService,
+  AndroidImageError,
+  isAndroidImageDir,
+  isAndroidImageFile,
+} from '../services/AndroidImageService.js'
 import { broadcast } from '../websocket.js'
 
 const router = Router()
@@ -60,6 +65,19 @@ router.post('/generate', uploadArtifact, async (req, res) => {
   try {
     let source: SyftSource
     if (file) {
+      // FR-12.2: an Android image is a container of filesystems, not something Syft can catalog.
+      // Uploading super.img directly used to reach Syft unchecked and come back as a near-empty
+      // SBOM — indistinguishable from a genuinely clean artifact. The local-path branch below has
+      // always detected this; the upload branch did not.
+      if (isAndroidImageFile(file.path)) {
+        res.json({
+          success: false,
+          error:
+            'This looks like an Android image (sparse/super/boot). Unpack its partitions first, ' +
+            'then scan the unpacked directory — see docs/sbom-cataloging-guidelines.md.',
+        })
+        return
+      }
       source = { kind: 'file', value: file.path }
     } else if (localPath) {
       // Scan a file or directory already on the host by path — no upload, so multi-GB local

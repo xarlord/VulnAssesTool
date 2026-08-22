@@ -19,6 +19,7 @@ const syftState = vi.hoisted(() => ({
 
 const androidState = vi.hoisted(() => ({
   isAndroidImageDir: vi.fn(),
+  isAndroidImageFile: vi.fn(() => false),
   generateSbom: vi.fn(),
 }))
 
@@ -59,7 +60,10 @@ vi.mock('../services/AndroidImageService.js', () => {
   function isAndroidImageDir(dir: string): boolean {
     return androidState.isAndroidImageDir(dir) as boolean
   }
-  return { AndroidImageService, AndroidImageError, isAndroidImageDir }
+  function isAndroidImageFile(filePath: string): boolean {
+    return androidState.isAndroidImageFile(filePath) as boolean
+  }
+  return { AndroidImageService, AndroidImageError, isAndroidImageDir, isAndroidImageFile }
 })
 
 // Imported after the mocks are registered, so these are the exact classes the route's
@@ -204,6 +208,24 @@ describe('POST /api/sbom/generate — uploaded artifact', () => {
     expect(res.body.meta).toMatchObject({ engine: 'syft', source: 'file', filename: 'app.jar' })
     const [source] = syftState.generateSbom.mock.calls[0] as [{ kind: string; value: string }]
     expect(source.kind).toBe('file')
+  })
+})
+
+// PROD-9: the Android guard existed only on the local-path branch below. An uploaded super.img
+// went straight to Syft and came back as a near-empty SBOM — which reads as a clean artifact.
+describe('POST /api/sbom/generate — uploaded Android image', () => {
+  it('refuses an uploaded Android image with unpacking guidance instead of scanning it', async () => {
+    androidState.isAndroidImageFile.mockReturnValue(true)
+
+    const res = await request(app)
+      .post('/api/sbom/generate')
+      .attach('artifact', Buffer.from('fake-sparse-image'), 'super.img')
+
+    expect(res.status).toBe(200)
+    expect(res.body.success).toBe(false)
+    expect(res.body.error).toMatch(/unpack/i)
+    // The point is that Syft is never asked to catalog it.
+    expect(syftState.generateSbom).not.toHaveBeenCalled()
   })
 })
 

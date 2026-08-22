@@ -82,6 +82,34 @@ export function isAndroidImageDir(dir: string): boolean {
   return false
 }
 
+/**
+ * True when a SINGLE FILE is an Android image container that Syft cannot read as-is: an Android
+ * sparse image, a raw LP `super` container, or a boot image.
+ *
+ * `isAndroidImageDir` only covers the opt-in local-path branch, which scans a directory. A user
+ * uploading `super.img` directly through the artifact input reached Syft unchecked and got back a
+ * near-empty SBOM that looked like a clean result — the exact outcome FR-12.2 exists to prevent.
+ * Detection is by magic bytes, not filename, so a renamed image is still caught.
+ */
+export function isAndroidImageFile(filePath: string): boolean {
+  try {
+    if (!fs.statSync(filePath).isFile()) return false
+  } catch {
+    return false
+  }
+
+  const head = readMagic(filePath, 0, 4)
+  if (head && head.equals(SPARSE_MAGIC)) return true
+
+  const geometry = readMagic(filePath, 4096, 4)
+  if (geometry && geometry.equals(LP_GEOMETRY_MAGIC)) return true
+
+  const boot = readMagic(filePath, 0, 8)
+  if (boot && boot.equals(BOOT_MAGIC)) return true
+
+  return false
+}
+
 /** Convert a Windows path (`D:\a\b`) to its WSL mount path (`/mnt/d/a/b`). */
 function toWslPath(winPath: string): string {
   const match = /^([A-Za-z]):[\\/](.*)$/.exec(winPath)
