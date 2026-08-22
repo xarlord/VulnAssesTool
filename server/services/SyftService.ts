@@ -83,7 +83,18 @@ export function assertRegistryImageRef(imageRef: string): void {
       'scan_failed',
     )
   }
-  const scheme = value.slice(0, value.indexOf(':')).toLowerCase()
+  // A scheme only exists if there is a colon, and only before the first '/' — otherwise the colon
+  // belongs to a tag or a registry port (`host:5000/repo`, `nginx:latest`).
+  //
+  // Take the index rather than trusting `slice(0, indexOf(':'))`: with no colon, indexOf returns
+  // -1 and slice(0, -1) silently drops the LAST CHARACTER, so bare names like `files`, `dirx`,
+  // `sbomx` and `attestations` collapsed onto real scheme names and were rejected as filesystem
+  // sources. Found by re-reading this guard after writing it; the original tests all used inputs
+  // containing a colon, so none of them caught it.
+  const colon = value.indexOf(':')
+  const slash = value.indexOf('/')
+  const hasScheme = colon > 0 && (slash === -1 || colon < slash)
+  const scheme = hasScheme ? value.slice(0, colon).toLowerCase() : ''
   if (scheme && (FILESYSTEM_SOURCE_SCHEMES as readonly string[]).includes(scheme)) {
     throw new SyftError(
       `Image reference may not use the local-filesystem source "${scheme}:". ` +

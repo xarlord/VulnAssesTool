@@ -116,6 +116,24 @@ describe('assertRegistryImageRef (SEC-1)', () => {
     }
   })
 
+  // Regression: the scheme was originally taken with `slice(0, indexOf(':'))`, and indexOf
+  // returns -1 when there is no colon, so slice(0, -1) dropped the last character. Bare image
+  // names collapsed onto real scheme names — `files` -> `file`, `dirx` -> `dir`, `sbomx` ->
+  // `sbom`, `attestations` -> `attestation` — and were refused as filesystem sources. Every
+  // original test input happened to contain a colon, so none of them caught it.
+  it('does not mistake a colon-less image name for a scheme', () => {
+    for (const ref of ['files', 'dirx', 'sbomx', 'attestations', 'file', 'dir']) {
+      expect(() => assertRegistryImageRef(ref), ref).not.toThrow()
+    }
+  })
+
+  // A colon after the first slash is a tag, not a scheme.
+  it('does not treat a tag or registry port as a scheme', () => {
+    for (const ref of ['myhost/dir:latest', 'myhost:5000/file:1.0', 'example.com/sbom:v2']) {
+      expect(() => assertRegistryImageRef(ref), ref).not.toThrow()
+    }
+  })
+
   it('rejects an empty or whitespace-only reference', () => {
     expect(() => assertRegistryImageRef('')).toThrow(/empty/i)
     expect(() => assertRegistryImageRef('   ')).toThrow(/empty/i)

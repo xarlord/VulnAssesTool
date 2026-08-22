@@ -55,14 +55,14 @@ export interface FilterStatistics {
 }
 
 /**
- * False Positive Filter - Main orchestrator class
- */
-/**
  * Severities this filter will never auto-suppress, whatever the configuration says (FR-15.1).
  * Configuration may add to the protected set; it cannot take these out of it.
  */
 const ALWAYS_PROTECTED_SEVERITIES: ReadonlyArray<Vulnerability['severity']> = ['critical', 'high']
 
+/**
+ * False Positive Filter - Main orchestrator class
+ */
 export class FalsePositiveFilter {
   private config: SystemConfig
   private tier1Filter: Tier1QuickFilter
