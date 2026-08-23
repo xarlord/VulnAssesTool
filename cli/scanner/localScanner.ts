@@ -21,6 +21,7 @@ import type {
 import type { CVEWithDetails } from '../../server/database/types.js'
 import { NvdDatabase } from '../../server/database/nvdDb.js'
 import { parseCpeFields } from '../../server/database/cpeFields.js'
+import { cveAffectsVersion, type ApplicabilityRow } from '../../server/database/versionRange.js'
 import { config, initializePaths } from '../../server/config.js'
 import { suggestCPEs } from '../../src/renderer/lib/utils/cpeUtils.js'
 
@@ -188,6 +189,25 @@ export function deriveSearchTiers(identifier: string, declaredCpe?: string): Sea
   return tiers
 }
 
+/**
+ * The component's concrete version for version-range filtering. Prefers the purl / `name@version`
+ * form; falls back to the version segment of an explicit CPE (the identifier itself or a declared
+ * CPE). Returns '' when no concrete version is known, which disables filtering (keeps all matches).
+ */
+export function resolveComponentVersion(identifier: string, declaredCpe?: string): string {
+  if (!identifier.startsWith('cpe:')) {
+    const { version } = parseComponentId(identifier)
+    if (version) return version
+  }
+  for (const cpe of [identifier, declaredCpe]) {
+    if (cpe && cpe.startsWith('cpe:')) {
+      const v = parseCpeFields(cpe).cpe_version
+      if (v && v !== '*' && v !== '-') return v
+    }
+  }
+  return ''
+}
+
 export interface CveMeta {
   isKev: boolean
   epssScore?: number
@@ -236,33 +256,27 @@ export class LocalScanner implements ScannerInstance {
         `NVD database at ${this.dbPath} is empty. Sync CVE data before scanning.`,
       )
     }
-    this.warnVersionMatchingUnavailable()
+    this.warnVersionMatchingBestEffort()
   }
 
   /**
-   * Warn that findings are not filtered by component version.
+   * Warn about the boundaries of version filtering.
    *
-   * This is unconditional, and that is deliberate. An earlier version only warned when the
-   * catalog had no version bounds, which implied a re-import would make results version-accurate.
-   * It would not: `deriveSearchTiers` reduces every component to a `vendor:product` term, so the
-   * value reaching `searchCVEsByCPE` never carries a version. Its literal branch has no version
-   * predicate, and its range branch is gated behind `parseCpeForRange`, which returns null for
-   * anything that is not a full CPE with a concrete version. So `isVersionInRange` is never
-   * consulted on this path whatever the data holds — a patched log4j 2.17.2 is still reported for
-   * Log4Shell after a perfect re-import.
-   *
-   * Dropping the data probe also removes a ~3M-row full scan (no index covers those four
-   * columns) that ran on every initialize() and, in the all-NULL case, had to read every row to
-   * prove the negative.
-   *
-   * Version-accurate matching needs the version-bearing CPE carried through the tier ladder;
-   * until then the honest thing is to say so every time rather than conditionally.
+   * `scanComponent` now applies version-range filtering (FR-03.1): for a CPE- or product-scoped
+   * match with a concrete component version, a candidate CVE is dropped when every one of its
+   * vulnerable configurations for that product excludes the version (see `cveAffectsVersion`), so
+   * a patched log4j 2.17.2 is no longer reported for Log4Shell. Two cases are still NOT filtered
+   * and are called out here so the output is not over-trusted:
+   *  - components with no concrete version (unversioned SBOM entries); and
+   *  - `name-only` matches, whose search term is too broad to scope applicability rows to the
+   *    right product — filtering them would risk excluding a genuinely vulnerable component.
+   * Version comparison is best-effort numeric-segment ordering, not full semver.
    */
-  private warnVersionMatchingUnavailable(): void {
+  private warnVersionMatchingBestEffort(): void {
     console.warn(
-      '[scan] WARNING: findings are NOT filtered by component version — matching is by ' +
-        'vendor/product only, so a patched version can still be reported. Treat results as ' +
-        'candidates to triage, not as confirmed vulnerabilities.',
+      '[scan] NOTE: version-range filtering is applied to CPE/product-scoped matches with a known ' +
+        'version (best-effort). Unversioned components and broad name-only matches are NOT ' +
+        'version-filtered — triage those findings rather than treating them as confirmed.',
     )
   }
   async scanComponent(
@@ -295,6 +309,18 @@ export class LocalScanner implements ScannerInstance {
 
     if (matched.size === 0) {
       return { vulnerabilities: [], fromCache: 0, fromApi: 0, errors: [] }
+    }
+
+    // Version-range filtering (FR-03.1): drop candidate CVEs whose vulnerable configurations
+    // exclude this component's concrete version (e.g. a patched log4j 2.17.2 no longer reported
+    // for Log4Shell). Only applied to CPE/product-scoped matches — a `name-only` term is too broad
+    // to scope applicability rows to the right product, so filtering it risks a false negative.
+    const version = resolveComponentVersion(identifier, options?.declaredCpe)
+    if (version && hitConfidence !== 'name-only') {
+      this.filterByComponentVersion(matched, version, matchedTerms)
+      if (matched.size === 0) {
+        return { vulnerabilities: [], fromCache: 0, fromApi: 0, errors: [] }
+      }
     }
 
     const ids = Array.from(matched.keys())
@@ -351,6 +377,64 @@ export class LocalScanner implements ScannerInstance {
       })
     }
     return out
+  }
+
+  /**
+   * Drop from `matched` any CVE whose vulnerable configurations for the matched product(s) exclude
+   * `version` (FR-03.1). Mutates `matched` in place. A CVE with no product-scoped applicability
+   * rows is kept — `cveAffectsVersion` is conservative, so an undecidable case never drops a
+   * finding. Scoping mirrors readFixedVersions: the matched terms appear literally in cpe23_uri.
+   */
+  private filterByComponentVersion(
+    matched: Map<string, CVEWithDetails>,
+    version: string,
+    matchedTerms: string[],
+  ): void {
+    const raw = this.db.getRawDb()
+    if (!raw || matched.size === 0) return
+    const ids = Array.from(matched.keys())
+    const placeholders = ids.map(() => '?').join(',')
+
+    const terms = matchedTerms.map((t) => t.toLowerCase()).filter(Boolean)
+    const scopeClause = terms.length ? ` AND (${terms.map(() => 'cpe23_uri LIKE ?').join(' OR ')})` : ''
+    const scopeParams = terms.map((t) => `%${t}%`)
+
+    const rows = raw
+      .prepare(
+        `SELECT cve_id, cpe23_uri,
+           version_start_including, version_start_excluding,
+           version_end_including, version_end_excluding
+         FROM cpe_matches
+         WHERE cve_id IN (${placeholders}) AND vulnerable = 1${scopeClause}`,
+      )
+      .all(...ids, ...scopeParams) as Array<{
+      cve_id: string
+      cpe23_uri: string
+      version_start_including: string | null
+      version_start_excluding: string | null
+      version_end_including: string | null
+      version_end_excluding: string | null
+    }>
+
+    const byCve = new Map<string, ApplicabilityRow[]>()
+    for (const row of rows) {
+      const list = byCve.get(row.cve_id) ?? []
+      list.push({
+        cpe23Uri: row.cpe23_uri,
+        range: {
+          versionStartIncluding: row.version_start_including ?? undefined,
+          versionStartExcluding: row.version_start_excluding ?? undefined,
+          versionEndIncluding: row.version_end_including ?? undefined,
+          versionEndExcluding: row.version_end_excluding ?? undefined,
+        },
+      })
+      byCve.set(row.cve_id, list)
+    }
+
+    for (const id of ids) {
+      const applicabilityRows = byCve.get(id) ?? []
+      if (!cveAffectsVersion(version, applicabilityRows)) matched.delete(id)
+    }
   }
 
   /** Batch-read first fixed version per CVE from cpe_matches version ranges, scoped to the product

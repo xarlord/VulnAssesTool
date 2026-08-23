@@ -12,7 +12,7 @@
  */
 
 import { describe, it, expect } from 'vitest'
-import { compareVersions, isVersionInRange } from './versionRange.js'
+import { compareVersions, isVersionInRange, cveAffectsVersion, type ApplicabilityRow } from './versionRange.js'
 
 describe('compareVersions', () => {
   it('orders versions by numeric segment value, not lexically', () => {
@@ -70,5 +70,52 @@ describe('isVersionInRange', () => {
 
   it('excludes a version at or above the exclusive upper bound', () => {
     expect(isVersionInRange('2.15.0', { versionStartIncluding: '2.0', versionEndExcluding: '2.15.0' })).toBe(false)
+  })
+})
+
+describe('cveAffectsVersion', () => {
+  // A row expressing a version range (the common NVD shape), version segment wildcarded.
+  const log4shellRange: ApplicabilityRow = {
+    cpe23Uri: 'cpe:2.3:a:apache:log4j:*:*:*:*:*:*:*:*',
+    range: { versionStartIncluding: '2.0', versionEndExcluding: '2.15.0' },
+  }
+
+  it('keeps a CVE when the component version is inside a vulnerable range', () => {
+    expect(cveAffectsVersion('2.14.1', [log4shellRange])).toBe(true)
+  })
+
+  it('drops a CVE when the component version is past the fixed version (the Log4Shell 2.17.2 case)', () => {
+    expect(cveAffectsVersion('2.17.2', [log4shellRange])).toBe(false)
+  })
+
+  it('matches a literal vulnerable version listed in the cpe23_uri (no bound columns)', () => {
+    const exact: ApplicabilityRow = { cpe23Uri: 'cpe:2.3:a:apache:log4j:2.14.1:*:*:*:*:*:*:*', range: {} }
+    expect(cveAffectsVersion('2.14.1', [exact])).toBe(true)
+    expect(cveAffectsVersion('2.17.2', [exact])).toBe(false)
+  })
+
+  it('treats a wildcard version with no bounds as "all versions vulnerable" (keeps)', () => {
+    const allVersions: ApplicabilityRow = { cpe23Uri: 'cpe:2.3:a:apache:log4j:*:*:*:*:*:*:*:*', range: {} }
+    expect(cveAffectsVersion('2.17.2', [allVersions])).toBe(true)
+  })
+
+  it('keeps the CVE if ANY of its configurations covers the version (union semantics)', () => {
+    const patchedRange: ApplicabilityRow = {
+      cpe23Uri: 'cpe:2.3:a:apache:log4j:*:*:*:*:*:*:*:*',
+      range: { versionEndExcluding: '2.15.0' },
+    }
+    const stillVulnRange: ApplicabilityRow = {
+      cpe23Uri: 'cpe:2.3:a:apache:log4j:*:*:*:*:*:*:*:*',
+      range: { versionStartIncluding: '2.16.0', versionEndExcluding: '2.17.1' },
+    }
+    expect(cveAffectsVersion('2.17.0', [patchedRange, stillVulnRange])).toBe(true)
+  })
+
+  it('keeps the CVE conservatively when there are no applicability rows to judge against', () => {
+    expect(cveAffectsVersion('2.17.2', [])).toBe(true)
+  })
+
+  it('keeps the CVE conservatively when the component version is unknown', () => {
+    expect(cveAffectsVersion('', [log4shellRange])).toBe(true)
   })
 })

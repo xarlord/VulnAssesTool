@@ -7,12 +7,20 @@
  * concrete component version falls inside such a range.
  */
 
+import { parseCpeFields } from './cpeFields.js'
+
 /** The four optional NVD version-range bound columns for a single cpe_matches row. */
 export interface VersionRange {
   versionStartIncluding?: string
   versionStartExcluding?: string
   versionEndIncluding?: string
   versionEndExcluding?: string
+}
+
+/** One vulnerable applicability configuration for a CVE+product: the cpe23_uri plus its bounds. */
+export interface ApplicabilityRow {
+  cpe23Uri: string
+  range: VersionRange
 }
 
 /**
@@ -73,6 +81,43 @@ export function isVersionInRange(version: string, range: VersionRange): boolean 
     return false
   }
   return true
+}
+
+/** Whether a bound object carries at least one of the four range bounds. */
+function hasAnyBound(range: VersionRange): boolean {
+  return (
+    range.versionStartIncluding !== undefined ||
+    range.versionStartExcluding !== undefined ||
+    range.versionEndIncluding !== undefined ||
+    range.versionEndExcluding !== undefined
+  )
+}
+
+/**
+ * Whether a CVE with the given product-scoped applicability rows affects `version`.
+ *
+ * NVD lists a CVE as several vulnerable configurations; the CVE affects a version if ANY single
+ * configuration covers it (union). A configuration covers `version` when:
+ *  - it carries version bounds and `version` falls inside them (`isVersionInRange`); or
+ *  - it has no bounds and its cpe23_uri names a wildcard/absent version — NVD's "all versions
+ *    vulnerable"; or
+ *  - it has no bounds and names a concrete version equal to `version` (literal match).
+ *
+ * Deliberately CONSERVATIVE: with no rows to judge against, or an unknown component version, it
+ * returns true (keep the finding). Dropping a CVE is a security-relevant exclusion, and a wrong
+ * drop is a false negative — worse than the false positive of keeping a candidate to triage. So a
+ * finding is dropped only when EVERY configuration definitively excludes the concrete version.
+ */
+export function cveAffectsVersion(version: string, rows: ApplicabilityRow[]): boolean {
+  if (!version || rows.length === 0) return true
+
+  return rows.some((row) => {
+    if (hasAnyBound(row.range)) return isVersionInRange(version, row.range)
+
+    const listed = parseCpeFields(row.cpe23Uri).cpe_version
+    if (!listed || listed === '*' || listed === '-') return true // all versions vulnerable
+    return compareVersions(version, listed) === 0 // literal single-version match
+  })
 }
 
 /** Split a version string into comparable segments on '.' and '-' separators. */
