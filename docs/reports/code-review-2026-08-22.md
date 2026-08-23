@@ -49,6 +49,20 @@ timing claim is withdrawn.** The finding counts it accompanied are deterministic
 
 ---
 
+### Third round — reviewing the round-two fixes
+
+Same discipline applied again. Three findings, all in code written during round two:
+
+| Finding                                                                                                                                                                                                   | Resolution                                                                                                                                                                                                   |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `hasAnyCpeVersionBounds` was left in `nvdDb.ts` with **zero callers** after F3 removed its only use — the precise “tested code nothing calls” pattern flagged as PROD-2/PROD-4 elsewhere in this document | Deleted                                                                                                                                                                                                      |
+| `cpeFields.ts` was extracted as a shared module with **no tests of its own**, while being the single point both writers and the migration depend on                                                       | 8 unit tests covering both CPE forms, short/unrecognised input, underscore preservation, and that each call returns a fresh object                                                                           |
+| `Cannot extract through symlink` was added to the tar patterns without justifying it against F6’s own lesson about diluting the signal                                                                    | Kept, with the reasoning recorded: each layer extracts into a freshly created empty directory, so a symlink in the way can only have been planted by an earlier member of the same attacker-supplied archive |
+
+Round three found no defect in the round-two _behaviour_ — the residue was dead code, a missing
+test, and an unjustified pattern. That is the signal the loop is converging rather than the review
+running out of patience.
+
 ## Resolution status
 
 Updated as fixes landed on `fix/review-findings`. Every fix ships with the test that would have

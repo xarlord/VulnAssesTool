@@ -23,6 +23,11 @@ const execFileAsync = promisify(execFile)
  *   - `Skipping to next header` was dropped: that is ordinary archive corruption, so it turned a
  *     truncated layer into a SECURITY line and diluted the signal.
  *   - the dots in `contains '..'` are escaped; unescaped they matched any two characters.
+ *
+ * `Cannot extract through symlink` is kept, and is a real signal *here* specifically: each layer
+ * extracts into a freshly created empty `layer-N` directory, so a symlink can only be in the way
+ * if an earlier member of the same attacker-supplied archive created it. That is the symlink-swap
+ * form of the same escape, not ambient noise.
  */
 const TAR_TRAVERSAL_PATTERNS = [/contains '\.\.'/i, /Path traversal/i, /Cannot extract through symlink/i]
 
