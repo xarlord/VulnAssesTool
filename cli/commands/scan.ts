@@ -277,6 +277,11 @@ export async function scanCommand(
       const componentRef = component.purl ?? `${component.name}@${component.version}`
       const scanResult = await scanner.scanComponent(purl, {
         preferLocal: true,
+        // Pass the declared CPE separately rather than choosing between it and the purl. Both
+        // contribute tiers, merged and ordered by confidence, so the declared CPE leads within a
+        // band but a broad bare-product term cannot pre-empt a scoped one. Note the ladder still
+        // stops at the first tier that matches, so lower tiers are fallbacks, not additions.
+        declaredCpe: component.cpe,
       })
       for (const vuln of scanResult.vulnerabilities) {
         const existing = vulnById.get(vuln.id)

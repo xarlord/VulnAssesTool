@@ -1859,6 +1859,34 @@ describe('Settings', () => {
       })
     })
 
+    it('queues the KEV sync instead of calling it when offline (FR-20)', async () => {
+      const { getPlatform } = await import('@/lib/platform')
+      const platform = getPlatform()
+      vi.mocked(platform.intelligence.syncKev).mockClear()
+
+      const { getOfflineQueue, resetOfflineQueue } = await import('@/lib/services/OfflineQueue')
+      // A fresh queue that reads navigator.onLine === false at construction.
+      Object.defineProperty(window.navigator, 'onLine', { configurable: true, get: () => false })
+      resetOfflineQueue()
+
+      try {
+        renderSettings()
+
+        const syncButtons = screen.getAllByText('Sync Now')
+        fireEvent.click(syncButtons[syncButtons.length - 1])
+
+        await waitFor(() => {
+          expect(screen.getByText(/queued/i)).toBeInTheDocument()
+        })
+        // Offline means the network sync must NOT have been attempted; it was deferred instead.
+        expect(platform.intelligence.syncKev).not.toHaveBeenCalled()
+        expect(getOfflineQueue().getQueue()).toHaveLength(1)
+      } finally {
+        Object.defineProperty(window.navigator, 'onLine', { configurable: true, get: () => true })
+        resetOfflineQueue()
+      }
+    })
+
     it('should show success message when KEV sync succeeds', async () => {
       const { getPlatform } = await import('@/lib/platform')
       const platform = getPlatform()

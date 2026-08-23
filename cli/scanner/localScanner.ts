@@ -20,6 +20,7 @@ import type {
 } from '../../src/renderer/lib/database/hybridScanner.js'
 import type { CVEWithDetails } from '../../server/database/types.js'
 import { NvdDatabase } from '../../server/database/nvdDb.js'
+import { parseCpeFields } from '../../server/database/cpeFields.js'
 import { config, initializePaths } from '../../server/config.js'
 import { suggestCPEs } from '../../src/renderer/lib/utils/cpeUtils.js'
 
@@ -87,16 +88,22 @@ export function parseComponentId(identifier: string): { name: string; version: s
 }
 
 /**
- * Lowercase + strip LIKE metacharacters (% _ \) and CPE wildcards (*) so a term
- * is safe and specific for searchCVEsByCPE. A wildcard-only term collapses to ''
- * (dropped) rather than matching every CVE.
+ * Lowercase + strip CPE wildcards (*) so a term is specific for searchCVEsByCPE. A wildcard-only
+ * term collapses to '' (dropped) rather than matching every CVE.
+ *
+ * This deliberately does NOT touch LIKE metacharacters. It used to delete `% _ \` as well, which
+ * looked like SQL hygiene but was destroying real queries: the DB layer already escapes them
+ * properly (`escapeLikePattern` + `ESCAPE '\'` in nvdDb/cpeSearch), so this was a second,
+ * lossy layer on top of a correct one. Underscores are pervasive in NVD product names —
+ * `spring_framework`, `commons_text`, `windows_10` — and 68.7% of the 161,533 distinct
+ * `cpe_product` values in a real catalog contain one. Deleting them turned
+ * `apache:commons_text` (1 hit, Text4Shell) into `apache:commonstext` (0 hits) and
+ * `vmware:spring_framework` (43 hits) into `vmware:springframework` (0). Measured, not guessed —
+ * see docs/reports/live-scan-defects (2026-08-22).
  */
 function sanitizeTerm(term: string | undefined): string {
   if (!term) return ''
-  return term
-    .toLowerCase()
-    .replace(/[%_\\*]/g, '')
-    .trim()
+  return term.toLowerCase().replace(/\*/g, '').trim()
 }
 
 /** Split a package name into meaningful search tokens. */
@@ -122,12 +129,36 @@ export interface SearchTier {
  * ladder: explicit CPE -> suggested CPE vendor:product -> full name -> longest token.
  * Each tier is returned separately so scanning can stop at the first tier that hits.
  */
-export function deriveSearchTiers(identifier: string): SearchTier[] {
+export function deriveSearchTiers(identifier: string, declaredCpe?: string): SearchTier[] {
+  // A CPE the SBOM actually declares is the most authoritative identifier available — it is the
+  // very key NVD indexes on — so its tiers go first, ahead of anything inferred from the purl.
+  // Previously the caller passed `component.purl ?? component.cpe`, so a declared CPE was used
+  // only when no purl existed, which for CycloneDX means essentially never. Measured cost of that
+  // on struts2-core 2.5.10: 1 finding / 0 KEV / CVE-2017-5638 missed via the purl, against
+  // 91 findings / 8 KEV / found via the declared CPE.
+  if (declaredCpe && declaredCpe.startsWith('cpe:') && !identifier.startsWith('cpe:')) {
+    // Order the merged ladder by CONFIDENCE, not by source. Concatenating the CPE's tiers ahead of
+    // the purl's put the CPE's broad bare-product (`name-only`) tier before the purl's scoped
+    // `cpe-estimated` tier — and scanComponent stops at the first tier that hits, so a wrong or
+    // obsolete declared vendor produced noisier results at LOWER confidence than the purl would
+    // have given. Declared CPE still leads within a confidence band, which is the intended
+    // precedence; it just cannot jump the band.
+    const merged = [...deriveSearchTiers(declaredCpe), ...deriveSearchTiers(identifier)]
+    const rank: Record<MatchConfidence, number> = { 'cpe-exact': 0, 'cpe-estimated': 1, 'name-only': 2 }
+    // Stable sort keeps declared-CPE first among equals (Array.prototype.sort is stable in ES2019+).
+    return merged.sort((a, b) => (rank[a.confidence] ?? 99) - (rank[b.confidence] ?? 99))
+  }
+
   if (identifier.startsWith('cpe:')) {
-    // cpe:2.3:part:vendor:product:version:...
-    const parts = identifier.split(':')
-    const vendor = sanitizeTerm(parts[3])
-    const product = sanitizeTerm(parts[4])
+    // Parse via the shared cpeFields helper rather than slicing `split(':')` by hand. The old
+    // hand-slice read parts[3]/parts[4] on the assumption of the 2.3 layout
+    // (`cpe:2.3:part:vendor:product`), but `startsWith('cpe:')` also admits the 2.2 form
+    // (`cpe:/a:vendor:product:version`), whose colon segments are shifted by one — so a 2.2 CPE
+    // searched for `<product>:<version>` as if it were `<vendor>:<product>`. parseCpeFields knows
+    // both layouts and is the same parser the importer uses, so they cannot drift.
+    const { cpe_vendor: cpeVendor, cpe_product: cpeProduct } = parseCpeFields(identifier)
+    const vendor = sanitizeTerm(cpeVendor ?? undefined)
+    const product = sanitizeTerm(cpeProduct ?? undefined)
     const tiers: SearchTier[] = []
     // Specific tier first; the broad bare-product term is a lower tier reached
     // only if vendor:product finds nothing (avoids cross-vendor over-matching).
@@ -205,9 +236,39 @@ export class LocalScanner implements ScannerInstance {
         `NVD database at ${this.dbPath} is empty. Sync CVE data before scanning.`,
       )
     }
+    this.warnVersionMatchingUnavailable()
   }
 
-  async scanComponent(identifier: string, _options?: { preferLocal?: boolean }): Promise<ScanComponentResult> {
+  /**
+   * Warn that findings are not filtered by component version.
+   *
+   * This is unconditional, and that is deliberate. An earlier version only warned when the
+   * catalog had no version bounds, which implied a re-import would make results version-accurate.
+   * It would not: `deriveSearchTiers` reduces every component to a `vendor:product` term, so the
+   * value reaching `searchCVEsByCPE` never carries a version. Its literal branch has no version
+   * predicate, and its range branch is gated behind `parseCpeForRange`, which returns null for
+   * anything that is not a full CPE with a concrete version. So `isVersionInRange` is never
+   * consulted on this path whatever the data holds — a patched log4j 2.17.2 is still reported for
+   * Log4Shell after a perfect re-import.
+   *
+   * Dropping the data probe also removes a ~3M-row full scan (no index covers those four
+   * columns) that ran on every initialize() and, in the all-NULL case, had to read every row to
+   * prove the negative.
+   *
+   * Version-accurate matching needs the version-bearing CPE carried through the tier ladder;
+   * until then the honest thing is to say so every time rather than conditionally.
+   */
+  private warnVersionMatchingUnavailable(): void {
+    console.warn(
+      '[scan] WARNING: findings are NOT filtered by component version — matching is by ' +
+        'vendor/product only, so a patched version can still be reported. Treat results as ' +
+        'candidates to triage, not as confirmed vulnerabilities.',
+    )
+  }
+  async scanComponent(
+    identifier: string,
+    options?: { preferLocal?: boolean; declaredCpe?: string },
+  ): Promise<ScanComponentResult> {
     const matched = new Map<string, CVEWithDetails>()
     let hitConfidence: MatchConfidence = 'name-only'
 
@@ -216,7 +277,7 @@ export class LocalScanner implements ScannerInstance {
     // cpe23_uri match (already scoped); a bare product/name/token uses the precise
     // cpe_product cascade instead of a blunt substring, cutting cross-product noise.
     const matchedTerms: string[] = []
-    for (const tier of deriveSearchTiers(identifier)) {
+    for (const tier of deriveSearchTiers(identifier, options?.declaredCpe)) {
       for (const term of tier.terms) {
         const cves = term.includes(':')
           ? this.db.searchCVEsByCPE(term, SEARCH_LIMIT)

@@ -14,6 +14,46 @@ import type { ContainerRuntime, ContainerPackage } from '../types/container.js'
 
 const execFileAsync = promisify(execFile)
 
+/**
+ * Patterns tar uses when it REFUSES a member whose path escapes the destination.
+ *
+ * Only refusals belong here, and only ones that reach the catch block.
+ *   - `Removing leading` was dropped: tar STRIPS the prefix and exits 0, so it never reaches the
+ *     catch this runs from — it was dead, and it is not a refusal either.
+ *   - `Skipping to next header` was dropped: that is ordinary archive corruption, so it turned a
+ *     truncated layer into a SECURITY line and diluted the signal.
+ *   - the dots in `contains '..'` are escaped; unescaped they matched any two characters.
+ *
+ * `Cannot extract through symlink` is kept, and is a real signal *here* specifically: each layer
+ * extracts into a freshly created empty `layer-N` directory, so a symlink can only be in the way
+ * if an earlier member of the same attacker-supplied archive created it. That is the symlink-swap
+ * form of the same escape, not ambient noise.
+ */
+const TAR_TRAVERSAL_PATTERNS = [/contains '\.\.'/i, /Path traversal/i, /Cannot extract through symlink/i]
+
+/**
+ * Surface a hostile archive member instead of losing it in the noise.
+ *
+ * Container layers are attacker-supplied (any registry image), and layer extraction runs with
+ * `tolerateErrors: true` because a Linux rootfs produces one stderr line per symlink Windows
+ * cannot create. That tolerance previously swallowed path-traversal refusals too, and the log
+ * line it did emit kept only the FIRST line of stderr — so a `../../` member rejected on line 500
+ * left no trace at all.
+ *
+ * Both tar implementations we run against already block the traversal (verified: GNU tar 1.35
+ * refuses `../../escaped.txt` outright), so this is detection, not prevention — the point is that
+ * a malicious image should be visible rather than silently tolerated.
+ */
+function reportTarPathTraversal(tarPath: string, stderr: string): void {
+  const offending = stderr.split('\n').filter((line) => TAR_TRAVERSAL_PATTERNS.some((pattern) => pattern.test(line)))
+  if (offending.length === 0) return
+  console.error(
+    `[ContainerService] SECURITY: ${path.basename(tarPath)} contains ${offending.length} archive ` +
+      `member(s) whose path escapes the extraction directory; tar refused them. ` +
+      `First: ${offending[0].trim()}`,
+  )
+}
+
 // Timeout for CLI commands (5 minutes)
 const COMMAND_TIMEOUT = 300_000
 
@@ -458,6 +498,7 @@ export class ContainerService {
       })
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error)
+      reportTarPathTraversal(tarPath, message)
       if (options?.tolerateErrors) {
         console.warn(
           `[ContainerService] tar reported errors extracting ${path.basename(tarPath)} (continuing): ${

@@ -582,6 +582,10 @@ export const useStore = create<AppState>()(
           vulnerabilities: [],
           components: [],
           dependencyGraph: undefined,
+          // Session-scoped incremental-scan state — never persisted (it mirrors `components`,
+          // which is also stripped). A reload therefore starts from a full scan.
+          lastScannedComponents: undefined,
+          lastScannedDbFingerprint: undefined,
         })),
         activeProfileId: state.activeProfileId,
         // FR-06.3: persist saved dashboard layouts so "Save dashboard configurations"

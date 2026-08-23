@@ -1096,3 +1096,167 @@ describe('createNvdDataImporter', () => {
     testDb.close()
   })
 })
+
+// The importer read `cpe.cpe23Uri`, which is the NVD API **1.0** field name. API 2.0 — the one
+// nvdApiV2Client actually calls — sends `criteria`. Confirmed against the live endpoint:
+//   cpeMatch keys = vulnerable, criteria, versionEndExcluding, matchCriteriaId
+// better-sqlite3 accepts the resulting `undefined` and stores NULL rather than throwing, so a sync
+// filled cpe_matches with rows that match nothing, silently. Every fixture above uses the 1.0
+// spelling, which is exactly why the suite never noticed. See docs/reports/code-review-2026-08-22.md.
+describe('NvdDataImporter — NVD API 2.0 cpeMatch shape', () => {
+  let importer2: NvdDataImporter
+
+  beforeEach(() => {
+    db = createTestDatabase()
+    importer2 = createNvdDataImporter(db)
+  })
+
+  afterEach(() => {
+    if (db) db.close()
+  })
+
+  const v2Cve = {
+    ...sampleCve,
+    id: 'CVE-2024-CRIT01',
+    configurations: [
+      {
+        operator: 'OR',
+        nodes: [
+          {
+            operator: 'OR',
+            cpeMatch: [
+              {
+                vulnerable: true,
+                criteria: 'cpe:2.3:a:apache:log4j:*:*:*:*:*:*:*:*',
+                matchCriteriaId: 'ABCD-1234',
+                versionStartIncluding: '2.0',
+                versionEndExcluding: '2.15.0',
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  }
+
+  it('stores the CPE URI and its version bounds from a real 2.0 payload', async () => {
+    const result = await importer2.importCves([v2Cve])
+    expect(result.success).toBe(true)
+
+    const row = db.prepare('SELECT * FROM cpe_matches WHERE cve_id = ?').get('CVE-2024-CRIT01') as
+      | Record<string, unknown>
+      | undefined
+
+    expect(row).toBeDefined()
+    expect(row!.cpe23_uri).toBe('cpe:2.3:a:apache:log4j:*:*:*:*:*:*:*:*')
+    // The bounds are the whole point: without them a wildcard CPE matches every version, which is
+    // how a patched log4j 2.17.2 was reported vulnerable to Log4Shell.
+    expect(row!.version_start_including).toBe('2.0')
+    expect(row!.version_end_excluding).toBe('2.15.0')
+  })
+
+  it('still accepts the legacy 1.0 cpe23Uri spelling', async () => {
+    const result = await importer2.importCves([{ ...sampleCve, id: 'CVE-2024-LEGACY' }])
+    expect(result.success).toBe(true)
+
+    const row = db.prepare('SELECT cpe23_uri FROM cpe_matches WHERE cve_id = ?').get('CVE-2024-LEGACY') as
+      | { cpe23_uri: string }
+      | undefined
+    expect(row?.cpe23_uri).toBe('cpe:2.3:a:vendor:product:1.0:*:*:*:*:*:*:*')
+  })
+
+  it('skips an entry carrying neither field instead of writing a NULL-URI row', async () => {
+    const malformed = {
+      ...sampleCve,
+      id: 'CVE-2024-NOURI',
+      configurations: [
+        { operator: 'OR', nodes: [{ operator: 'OR', cpeMatch: [{ vulnerable: true, versionEndExcluding: '9.9' }] }] },
+      ],
+    }
+
+    const result = await importer2.importCves([malformed])
+    expect(result.success).toBe(true)
+
+    const count = db.prepare('SELECT COUNT(*) as c FROM cpe_matches WHERE cve_id = ?').get('CVE-2024-NOURI') as {
+      c: number
+    }
+    expect(count.c).toBe(0)
+  })
+})
+
+// Re-review finding F5. cpe_matches carries four indexed columns (cpe_part/vendor/product/version)
+// that back cpeSearch's fast product path; migration 10 backfills them. Neither INSERT path wrote
+// them, and BOTH delete the CVE's rows before re-inserting — so an incremental sync did not merely
+// skip new rows, it ERASED the backfill for every CVE it touched, silently dropping those rows off
+// the indexed path.
+describe('NvdDataImporter — indexed CPE columns survive a re-sync (F5)', () => {
+  let importer3: NvdDataImporter
+
+  beforeEach(() => {
+    db = createTestDatabase()
+    importer3 = createNvdDataImporter(db)
+  })
+
+  afterEach(() => {
+    if (db) db.close()
+  })
+
+  const cve = {
+    ...sampleCve,
+    id: 'CVE-2024-IDX01',
+    configurations: [
+      {
+        operator: 'OR',
+        nodes: [
+          {
+            operator: 'OR',
+            cpeMatch: [{ vulnerable: true, criteria: 'cpe:2.3:a:apache:commons_text:1.9:*:*:*:*:*:*:*' }],
+          },
+        ],
+      },
+    ],
+  }
+
+  function row(): Record<string, unknown> | undefined {
+    return db.prepare('SELECT * FROM cpe_matches WHERE cve_id = ?').get('CVE-2024-IDX01') as
+      | Record<string, unknown>
+      | undefined
+  }
+
+  it('populates the indexed columns on first import', async () => {
+    expect((await importer3.importCves([cve])).success).toBe(true)
+
+    const r = row()
+    expect(r?.cpe_part).toBe('a')
+    expect(r?.cpe_vendor).toBe('apache')
+    // The underscore must survive: sanitizeTerm used to strip it, and 68.7% of real cpe_product
+    // values contain one.
+    expect(r?.cpe_product).toBe('commons_text')
+    expect(r?.cpe_version).toBe('1.9')
+  })
+
+  it('still has them after a second import of the same CVE (the erasure case)', async () => {
+    await importer3.importCves([cve])
+    // Simulate migration 10 having backfilled, then an incremental sync touching the CVE again.
+    await importer3.importCves([cve], { updateExisting: true })
+
+    const r = row()
+    expect(r?.cpe_vendor).toBe('apache')
+    expect(r?.cpe_product).toBe('commons_text')
+  })
+
+  it('stores an unparseable URI rather than dropping it, with null fields', async () => {
+    const odd = {
+      ...sampleCve,
+      id: 'CVE-2024-IDX02',
+      configurations: [
+        { operator: 'OR', nodes: [{ operator: 'OR', cpeMatch: [{ vulnerable: true, criteria: 'not-a-cpe' }] }] },
+      ],
+    }
+    expect((await importer3.importCves([odd])).success).toBe(true)
+
+    const r = db.prepare('SELECT * FROM cpe_matches WHERE cve_id = ?').get('CVE-2024-IDX02') as Record<string, unknown>
+    expect(r.cpe23_uri).toBe('not-a-cpe')
+    expect(r.cpe_product).toBeNull()
+  })
+})

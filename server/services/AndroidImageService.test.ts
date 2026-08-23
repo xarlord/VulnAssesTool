@@ -69,7 +69,8 @@ vi.mock('node:child_process', () => {
 // Imported after the mock above is registered (see ContainerService.test.ts / SyftService.test.ts
 // for the same pattern): generateSbom shells out via `spawn`, which must be mocked before the
 // module under test is loaded.
-const { isAndroidImageDir, AndroidImageService, AndroidImageError } = await import('./AndroidImageService.js')
+const { isAndroidImageDir, isAndroidImageFile, AndroidImageService, AndroidImageError } =
+  await import('./AndroidImageService.js')
 
 /** Runs `fn` with `process.platform` temporarily forced to `value`, regardless of the real host OS. */
 async function withPlatform<T>(value: NodeJS.Platform, fn: () => Promise<T>): Promise<T> {
@@ -500,5 +501,57 @@ describe('AndroidImageService.generateSbom — output validation', () => {
     } finally {
       parseSpy.mockRestore()
     }
+  })
+})
+
+// PROD-9 (docs/reports/code-review-2026-08-22.md). isAndroidImageDir guarded only the opt-in
+// local-path branch of /api/sbom/generate. A user uploading super.img straight through the
+// artifact input reached Syft unchecked and got back a near-empty SBOM — indistinguishable from a
+// genuinely clean artifact, which is precisely the outcome FR-12.2 exists to prevent.
+describe('isAndroidImageFile (FR-12.2, upload path)', () => {
+  let dir: string
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'android-file-'))
+  })
+
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  /** Write `magic` at `offset`, padding with zeros, and return the path. */
+  function writeImage(name: string, magic: Buffer, offset: number): string {
+    const file = path.join(dir, name)
+    const buf = Buffer.alloc(offset + magic.length + 16, 0)
+    magic.copy(buf, offset)
+    fs.writeFileSync(file, buf)
+    return file
+  }
+
+  it('detects an Android sparse image by magic bytes, not by filename', () => {
+    // Renamed on purpose: filename-based detection would miss this.
+    const file = writeImage('artifact.bin', Buffer.from([0x3a, 0xff, 0x26, 0xed]), 0)
+    expect(isAndroidImageFile(file)).toBe(true)
+  })
+
+  it('detects a raw LP super container by its geometry magic at offset 4096', () => {
+    const file = writeImage('super.img', Buffer.from([0x67, 0x44, 0x6c, 0x61]), 4096)
+    expect(isAndroidImageFile(file)).toBe(true)
+  })
+
+  it('detects a boot image', () => {
+    const file = writeImage('boot.img', Buffer.from('ANDROID!', 'ascii'), 0)
+    expect(isAndroidImageFile(file)).toBe(true)
+  })
+
+  it('leaves ordinary uploads alone', () => {
+    const jar = path.join(dir, 'app.jar')
+    fs.writeFileSync(jar, Buffer.from('PK\u0003\u0004 not an android image'))
+    expect(isAndroidImageFile(jar)).toBe(false)
+  })
+
+  it('returns false for a directory or a missing path rather than throwing', () => {
+    expect(isAndroidImageFile(dir)).toBe(false)
+    expect(isAndroidImageFile(path.join(dir, 'nope.img'))).toBe(false)
   })
 })

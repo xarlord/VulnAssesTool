@@ -1273,3 +1273,102 @@ describe('createContainerService', () => {
     expect(createContainerService()).toBeInstanceOf(ContainerService)
   })
 })
+
+// SEC-3 (docs/reports/code-review-2026-08-22.md). Container layers are attacker-supplied — any
+// registry image — and layer extraction runs with tolerateErrors:true because a Linux rootfs emits
+// one stderr line per symlink Windows cannot create. That tolerance also swallowed path-traversal
+// refusals, and the one line it did log kept only the FIRST line of stderr, so a hostile member
+// rejected further down left no trace.
+//
+// Both tar implementations we run against already BLOCK the traversal (verified directly: GNU tar
+// 1.35 refuses `../../escaped.txt` with a non-zero exit and writes nothing outside the
+// destination), so this is detection, not prevention. A malicious image should be visible.
+describe('ContainerService.extractTar surfaces path traversal (SEC-3)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('logs a security error for a refused ../ member even when errors are tolerated', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    execState.handlers.set('tar', () => {
+      // Real GNU tar output shape, with the traversal line buried in symlink noise.
+      throw new Error(
+        [
+          'tar: dev/null: Cannot mknod: Operation not permitted',
+          "tar: Removing leading `../../' from member names",
+          "tar: ../../escaped.txt: Member name contains '..'",
+          'tar: Exiting with failure status due to previous errors',
+        ].join('\n'),
+      )
+    })
+    const svc = new ContainerService() as unknown as PrivateService
+
+    await expect(
+      svc.extractTar(path.join(os.tmpdir(), 'evil', 'layer.tar'), path.join(os.tmpdir(), 'dest'), {
+        tolerateErrors: true,
+      }),
+    ).resolves.toBeUndefined()
+
+    // Tolerating the exit must not mean tolerating this silently.
+    const logged = consoleError.mock.calls.map((c) => String(c[0])).join('\n')
+    expect(logged).toMatch(/SECURITY/)
+    expect(logged).toMatch(/escapes the extraction directory/)
+  })
+
+  // Re-review finding F6: two of the original patterns were wrong. `Removing leading` is emitted
+  // when tar STRIPS a prefix and exits 0, so it never reaches this catch block at all; and
+  // `Skipping to next header` is ordinary archive corruption, which turned a truncated layer into
+  // a SECURITY line. Corruption must stay quiet or the signal is worthless.
+  it('does not report ordinary archive corruption as a security event', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    execState.handlers.set('tar', () => {
+      throw new Error(['tar: Skipping to next header', 'tar: Exiting with failure status'].join('\n'))
+    })
+    const svc = new ContainerService() as unknown as PrivateService
+
+    await expect(
+      svc.extractTar(path.join(os.tmpdir(), 'corrupt', 'layer.tar'), path.join(os.tmpdir(), 'dest3'), {
+        tolerateErrors: true,
+      }),
+    ).resolves.toBeUndefined()
+
+    expect(consoleError.mock.calls.map((c) => String(c[0])).join('\n')).not.toMatch(/SECURITY/)
+  })
+
+  // The dots were unescaped, so /contains '..'/ matched any two characters between the quotes.
+  it('does not fire on an unrelated quoted two-character message', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    execState.handlers.set('tar', () => {
+      throw new Error(`tar: member contains 'ab' which is fine`)
+    })
+    const svc = new ContainerService() as unknown as PrivateService
+
+    await expect(
+      svc.extractTar(path.join(os.tmpdir(), 'ok2', 'layer.tar'), path.join(os.tmpdir(), 'dest4'), {
+        tolerateErrors: true,
+      }),
+    ).resolves.toBeUndefined()
+
+    expect(consoleError.mock.calls.map((c) => String(c[0])).join('\n')).not.toMatch(/SECURITY/)
+  })
+
+  it('stays quiet for ordinary symlink noise, so the signal is not diluted', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    execState.handlers.set('tar', () => {
+      throw new Error(
+        ['tar: usr/bin/x: Cannot create symlink: Operation not permitted', 'tar: Exiting with failure status'].join(
+          '\n',
+        ),
+      )
+    })
+    const svc = new ContainerService() as unknown as PrivateService
+
+    await expect(
+      svc.extractTar(path.join(os.tmpdir(), 'ok', 'layer.tar'), path.join(os.tmpdir(), 'dest2'), {
+        tolerateErrors: true,
+      }),
+    ).resolves.toBeUndefined()
+
+    expect(consoleError.mock.calls.map((c) => String(c[0])).join('\n')).not.toMatch(/SECURITY/)
+  })
+})

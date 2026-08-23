@@ -4,6 +4,9 @@ import { useStore } from '@/store/useStore'
 import { getPlatform } from '@/lib/platform'
 import { isValidNvdApiKey } from '@/lib/api/nvd'
 import { getSecureKeyService } from '@/lib/storage'
+import { getOfflineQueue } from '@/lib/services/OfflineQueue'
+import { queueNvdSyncIfOffline, queueKevSyncIfOffline } from '@/lib/services/offlineQueueHandlers'
+import { toast } from '@/components/Toaster'
 import {
   Shield,
   FileText,
@@ -328,6 +331,12 @@ export function Settings() {
     setIsSyncingKev(true)
     setKevSyncError(null)
     setKevSyncSuccess(null)
+    // Offline: queue the sync (it needs the internet) and let it replay on reconnect (FR-20).
+    if (queueKevSyncIfOffline(getOfflineQueue())) {
+      setKevSyncSuccess('Offline — KEV sync queued; it will run automatically when back online.')
+      setIsSyncingKev(false)
+      return
+    }
     try {
       const response = await getPlatform().intelligence.syncKev()
       if (response.success && response.result) {
@@ -649,6 +658,12 @@ export function Settings() {
   const handleSyncNow = async () => {
     setIsSyncing(true)
     setSyncStatus(null)
+    // Offline: queue the delta sync (it needs the internet) and let it replay on reconnect (FR-20).
+    if (queueNvdSyncIfOffline(getOfflineQueue(), false)) {
+      toast.info('Offline', 'Database sync queued; it will run automatically when back online.')
+      setIsSyncing(false)
+      return
+    }
     console.log('[Settings] Starting delta sync...')
     try {
       const result = await getPlatform().database.startDeltaSync(false)

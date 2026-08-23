@@ -11,8 +11,15 @@
 
 import Database from 'better-sqlite3'
 import type { NvdCveV2 } from './nvdApiV2Client.js'
+import { parseCpeFields } from '../cpeFields.js'
 
 type BetterDb = InstanceType<typeof Database>
+
+/** The four indexed CPE columns, in the order the INSERT below binds them. */
+function cpeFieldValues(uri: string): [string | null, string | null, string | null, string | null] {
+  const f = parseCpeFields(uri)
+  return [f.cpe_part, f.cpe_vendor, f.cpe_product, f.cpe_version]
+}
 
 /**
  * Import progress information
@@ -522,12 +529,22 @@ export class NvdDataImporter {
 
     if (!cve.configurations) return matches
 
+    let skipped = 0
     for (const config of cve.configurations) {
       for (const node of config.nodes) {
         for (const cpe of node.cpeMatch) {
+          // NVD API 2.0 sends `criteria`; `cpe23Uri` is the 1.0 spelling, accepted as a fallback.
+          const cpeUri = cpe.criteria ?? cpe.cpe23Uri
+          if (!cpeUri) {
+            // Never insert a row with no CPE URI. better-sqlite3 accepts `undefined` and writes
+            // NULL, which is how reading the wrong field name produced 3M rows matching nothing
+            // instead of an error. Count and report it rather than storing junk.
+            skipped++
+            continue
+          }
           matches.push({
             cve_id: cve.id,
-            cpe23_uri: cpe.cpe23Uri,
+            cpe23_uri: cpeUri,
             vulnerable: cpe.vulnerable ? 1 : 0,
             version_start_including: cpe.versionStartIncluding || null,
             version_start_excluding: cpe.versionStartExcluding || null,
@@ -536,6 +553,10 @@ export class NvdDataImporter {
           })
         }
       }
+    }
+
+    if (skipped > 0) {
+      console.warn(`[NvdDataImporter] ${cve.id}: skipped ${skipped} cpeMatch entr(ies) with no criteria/cpe23Uri`)
     }
 
     return matches
@@ -604,12 +625,17 @@ export class NvdDataImporter {
 
     if (matches.length === 0) return
 
+    // Populate the indexed cpe_part/vendor/product/version columns too. This DELETEs the CVE's
+    // rows and re-inserts, so omitting them did not merely skip new rows — it ERASED migration 10's
+    // backfill for every CVE an incremental sync touched, dropping them off the indexed product
+    // path that cpeSearch relies on.
     const stmt = this.db.prepare(`
       INSERT INTO cpe_matches (
         cve_id, cpe23_uri, vulnerable,
         version_start_including, version_start_excluding,
-        version_end_including, version_end_excluding
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        version_end_including, version_end_excluding,
+        cpe_part, cpe_vendor, cpe_product, cpe_version
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
 
     for (const match of matches) {
@@ -621,6 +647,7 @@ export class NvdDataImporter {
         match.version_start_excluding,
         match.version_end_including,
         match.version_end_excluding,
+        ...cpeFieldValues(match.cpe23_uri),
       )
     }
   }
