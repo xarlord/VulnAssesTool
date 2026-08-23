@@ -5,8 +5,16 @@ import type { ScanProgressEvent } from '@/lib/api/vulnMatcher'
 import { refreshVulnerabilityData } from '@/lib/refresh'
 import { getSecureKeyService } from '@/lib/storage'
 import { enrichVulnerabilities } from '@/lib/services/intelligence/enrichVulnerabilities'
+import { createIncrementalScanService } from '@/lib/services/IncrementalScanService'
+import {
+  computeDbFingerprint,
+  mergeIncrementalScanResults,
+  shouldForceFullRescan,
+} from '@/lib/services/incrementalScanPlan'
+import { getPlatform } from '@/lib/platform'
 import { logVulnerabilityScan } from '@/lib/audit'
-import type { AppSettings, Project, Vulnerability } from '@@/types'
+import type { AppSettings, Component, Project, Vulnerability } from '@@/types'
+import type { DatabaseStats } from '@@/types/ipc'
 
 interface UseProjectScanArgs {
   project: Project | null | undefined
@@ -64,9 +72,36 @@ export function useProjectScan({ project, updateProject, settings }: UseProjectS
     // value rather than a component-count proxy.
     const scanStartedAt = Date.now()
 
+    // Decide full vs incremental (FR-18.1). A change in the vulnerability database, or no prior
+    // scan this session, forces a FULL scan (FR-18.2) so a CVE newly published against an
+    // unchanged component is still found — the correctness hazard of a naive component-only diff.
+    let dbStats: DatabaseStats | null = null
+    try {
+      const statsResponse = await getPlatform().database.getStats()
+      dbStats = statsResponse.success ? statsResponse.stats : null
+    } catch {
+      dbStats = null
+    }
+    const currentDbFingerprint = computeDbFingerprint(dbStats)
+
+    let componentsToScan: Component[] = project.components
+    let isIncremental = false
+    if (project.lastScannedComponents && !shouldForceFullRescan(project, currentDbFingerprint)) {
+      const plan = createIncrementalScanService().prepareIncrementalScan(
+        project.id,
+        project.lastScannedComponents,
+        project.components,
+      )
+      if (!plan.needsFullRescan) {
+        componentsToScan = plan.componentsToScan
+        isIncremental = true
+        appendLog(plan.summary.split('\n')[0])
+      }
+    }
+
     try {
       const results = await matchVulnerabilitiesForComponents(
-        project.components,
+        componentsToScan,
         nvdApiKey ?? undefined,
         handleMatchProgress,
       )
@@ -102,18 +137,28 @@ export function useProjectScan({ project, updateProject, settings }: UseProjectS
       const existingVulnerabilities = project.vulnerabilities || []
       const mergedVulnerabilities: Vulnerability[] = []
 
-      for (const existingVuln of existingVulnerabilities) {
-        const foundInScan = allVulnerabilities.find((v) => v.id === existingVuln.id)
-        if (foundInScan) {
-          mergedVulnerabilities.push(foundInScan)
-        } else {
-          mergedVulnerabilities.push(existingVuln)
+      if (isIncremental) {
+        // Only the changed components were rescanned. Fold the fresh findings back into the prior
+        // ones so unchanged components keep their vulnerabilities and a CVE shared with a rescanned
+        // component keeps every component it affects (see mergeIncrementalScanResults).
+        const currentIds = new Set(project.components.map((c) => c.id))
+        mergedVulnerabilities.push(
+          ...mergeIncrementalScanResults(existingVulnerabilities, allVulnerabilities, currentIds),
+        )
+      } else {
+        for (const existingVuln of existingVulnerabilities) {
+          const foundInScan = allVulnerabilities.find((v) => v.id === existingVuln.id)
+          if (foundInScan) {
+            mergedVulnerabilities.push(foundInScan)
+          } else {
+            mergedVulnerabilities.push(existingVuln)
+          }
         }
-      }
 
-      for (const scanVuln of allVulnerabilities) {
-        if (!existingVulnerabilities.some((v) => v.id === scanVuln.id)) {
-          mergedVulnerabilities.push(scanVuln)
+        for (const scanVuln of allVulnerabilities) {
+          if (!existingVulnerabilities.some((v) => v.id === scanVuln.id)) {
+            mergedVulnerabilities.push(scanVuln)
+          }
         }
       }
 
@@ -140,6 +185,10 @@ export function useProjectScan({ project, updateProject, settings }: UseProjectS
         lastScanAt: new Date(),
         lastScanDurationMs: Date.now() - scanStartedAt,
         updatedAt: new Date(),
+        // Snapshot what was scanned so the next scan can diff against it (FR-18.1); record the
+        // DB fingerprint so a database change forces the next scan to be full (FR-18.2).
+        lastScannedComponents: project.components,
+        lastScannedDbFingerprint: currentDbFingerprint,
         statistics: {
           ...project.statistics,
           totalVulnerabilities: stats.total,

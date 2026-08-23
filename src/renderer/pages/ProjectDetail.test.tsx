@@ -1865,6 +1865,79 @@ describe('ProjectDetail', () => {
       )
     })
 
+    it('rescans only the changed component and preserves prior findings on unchanged ones (FR-18.1)', async () => {
+      // The global platform mock's getStats() returns { version: 1, lastUpdate: null, totalCves: 0 },
+      // so the current DB fingerprint is 'db:1|null|0'. Matching it in lastScannedDbFingerprint means
+      // the DB is unchanged since the last scan, so the scan takes the incremental path — not a full rescan.
+      const lodash = {
+        id: 'comp-1',
+        name: 'lodash',
+        version: '4.17.21',
+        type: 'library' as const,
+        purl: 'pkg:npm/lodash@4.17.21',
+        licenses: ['MIT'],
+        vulnerabilities: ['CVE-2021-23337'],
+      }
+      const express = {
+        id: 'comp-3',
+        name: 'express',
+        version: '4.18.2',
+        type: 'library' as const,
+        purl: 'pkg:npm/express@4.18.2',
+        licenses: ['MIT'],
+        vulnerabilities: [],
+      }
+      // Three components so that changing exactly one is a 33% change — below the 50% threshold
+      // at which the incremental service falls back to a full rescan.
+      const incrementalProject = createMockProject({
+        components: [
+          lodash,
+          {
+            id: 'comp-2',
+            name: 'react',
+            version: '18.2.0',
+            type: 'framework',
+            purl: 'pkg:npm/react@18.2.0',
+            licenses: ['MIT'],
+            vulnerabilities: [],
+          },
+          express,
+        ],
+        lastScannedDbFingerprint: 'db:1|null|0',
+        // Snapshot at the last scan: lodash + express identical to now, react at an older version.
+        lastScannedComponents: [
+          lodash,
+          {
+            id: 'comp-2',
+            name: 'react',
+            version: '18.1.0',
+            type: 'framework',
+            purl: 'pkg:npm/react@18.1.0',
+            licenses: ['MIT'],
+            vulnerabilities: [],
+          },
+          express,
+        ],
+      })
+
+      vi.mocked(matchVulnerabilitiesForComponents).mockResolvedValue(new Map([['comp-2', []]]))
+
+      renderProjectDetail(incrementalProject)
+      fireEvent.click(screen.getByText('Scan for Vulnerabilities'))
+
+      await waitFor(() => expect(mockUpdateProject).toHaveBeenCalled(), { timeout: 10000 })
+
+      // Only the changed component (react) was rescanned — lodash was skipped.
+      const scanned = vi.mocked(matchVulnerabilitiesForComponents).mock.calls[0][0]
+      expect(scanned.map((c) => c.id)).toEqual(['comp-2'])
+
+      // lodash was not rescanned, yet its prior findings survive the merge.
+      const update = mockUpdateProject.mock.calls[0][1] as Partial<Project>
+      const mergedIds = (update.vulnerabilities ?? []).map((v) => v.id)
+      expect(mergedIds).toContain('CVE-2021-23337')
+      expect(mergedIds).toContain('CVE-2022-12345')
+    })
+
     it('should handle scan errors gracefully', async () => {
       // Use a mock that will fail immediately
       vi.mocked(matchVulnerabilitiesForComponents).mockImplementation(() => Promise.reject(new Error('Scan failed')))

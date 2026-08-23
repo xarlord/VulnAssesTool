@@ -89,22 +89,22 @@ Updated as fixes landed on `fix/review-findings`. Every fix ships with the test 
 caught the defect, and each of those tests was mutation-checked — reverting the fix turns exactly
 the new assertions red. Nothing here is marked fixed on the strength of a passing suite alone.
 
-| ID             | Status        | How it was verified                                                                                                                                                           |
-| -------------- | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| SEC-1          | **Fixed**     | `assertRegistryImageRef` rejects filesystem schemes and leading `-`. Re-ran both original exploits against the rebuilt server: `dir:<host path>` and `--help` are now refused |
-| SEC-2          | **Fixed**     | Empty and implausibly-shrunk catalogs refused. Mutation-checked: disabling the guards turns the two new assertions red                                                        |
-| SEC-3          | **Fixed**     | Traversal refusals are now detected across the whole of tar stderr and logged as SECURITY even under `tolerateErrors`; prevention was already handled by tar itself           |
-| PROD-1         | **Fixed**     | `restoreBackup` verifies the file and requires `valid`. Two tests that encoded the defect were rewritten                                                                      |
-| PROD-2         | Open (HIGH)   | Needs a decision, not a patch — wire the offline queue into the mutating paths, or delete it. See below                                                                       |
-| PROD-3         | **Fixed**     | Badge chain now distinguishes a declared CPE from an auto-selected estimate; mutation-checked                                                                                 |
-| PROD-4         | Open (MEDIUM) | Same decision as PROD-2: `IncrementalScanService` has no caller and no vuln-DB change trigger                                                                                 |
-| PROD-5         | Open (MEDIUM) | Unknown reachability still reported as `reachable: false`; downstream confidence gate keeps the safety outcome correct today                                                  |
-| PROD-6         | **Fixed**     | CSAF and OpenVEX are refused explicitly instead of parsing to an empty statement list; 4 mutation-checked tests                                                               |
-| PROD-7         | **Fixed**     | Critical/High protection moved from configuration into a code invariant; mutation-checked                                                                                     |
-| PROD-8         | Open (LOW)    | `--max-gaps` remains opt-in; needs a product call on the default                                                                                                              |
-| PROD-9         | **Fixed**     | `isAndroidImageFile` detects sparse/super/boot by magic bytes (not filename) and the upload branch refuses with unpacking guidance                                            |
-| PROD-10        | **Fixed**     | Requirement corrected, not the code — FR-17 said "most restrictive" where SPDX `OR` means least                                                                               |
-| DOC-1 … DOC-12 | **Fixed**     | All twelve; DOC-10/DOC-12 resolved as one defect (the FR-23 row, not the summary count)                                                                                       |
+| ID             | Status        | How it was verified                                                                                                                                                                                                                                                                |
+| -------------- | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SEC-1          | **Fixed**     | `assertRegistryImageRef` rejects filesystem schemes and leading `-`. Re-ran both original exploits against the rebuilt server: `dir:<host path>` and `--help` are now refused                                                                                                      |
+| SEC-2          | **Fixed**     | Empty and implausibly-shrunk catalogs refused. Mutation-checked: disabling the guards turns the two new assertions red                                                                                                                                                             |
+| SEC-3          | **Fixed**     | Traversal refusals are now detected across the whole of tar stderr and logged as SECURITY even under `tolerateErrors`; prevention was already handled by tar itself                                                                                                                |
+| PROD-1         | **Fixed**     | `restoreBackup` verifies the file and requires `valid`. Two tests that encoded the defect were rewritten                                                                                                                                                                           |
+| PROD-2         | **Fixed**     | Offline queue wired: NVD delta sync + CISA KEV sync requested while offline are queued (`offlineQueueHandlers.ts`, registered in `main.tsx`, branched in `Settings.tsx`) and replay on reconnect. Handler + decision + Settings integration tests, all mutation-checkable          |
+| PROD-3         | **Fixed**     | Badge chain now distinguishes a declared CPE from an auto-selected estimate; mutation-checked                                                                                                                                                                                      |
+| PROD-4         | **Fixed**     | `IncrementalScanService` wired into the project scan (`useProjectScan.ts`); a DB fingerprint change forces a full rescan (`shouldForceFullRescan`, FR-18.2) so new CVEs against unchanged components are still found. Merge helper + predicate + incremental-scan integration test |
+| PROD-5         | Open (MEDIUM) | Unknown reachability still reported as `reachable: false`; downstream confidence gate keeps the safety outcome correct today                                                                                                                                                       |
+| PROD-6         | **Fixed**     | CSAF and OpenVEX are refused explicitly instead of parsing to an empty statement list; 4 mutation-checked tests                                                                                                                                                                    |
+| PROD-7         | **Fixed**     | Critical/High protection moved from configuration into a code invariant; mutation-checked                                                                                                                                                                                          |
+| PROD-8         | Open (LOW)    | `--max-gaps` remains opt-in; needs a product call on the default                                                                                                                                                                                                                   |
+| PROD-9         | **Fixed**     | `isAndroidImageFile` detects sparse/super/boot by magic bytes (not filename) and the upload branch refuses with unpacking guidance                                                                                                                                                 |
+| PROD-10        | **Fixed**     | Requirement corrected, not the code — FR-17 said "most restrictive" where SPDX `OR` means least                                                                                                                                                                                    |
+| DOC-1 … DOC-12 | **Fixed**     | All twelve; DOC-10/DOC-12 resolved as one defect (the FR-23 row, not the summary count)                                                                                                                                                                                            |
 
 ### The live-catalog matching defects
 
@@ -147,12 +147,24 @@ populate them.
 
 ### What is left, and why it is left
 
-**PROD-2 and PROD-4 are decisions, not patches.** `OfflineQueue` (670 lines) and
-`IncrementalScanService` (323 lines) are both fully implemented, fully tested, and called by
-nothing. Wiring either one changes runtime behaviour across the app and deserves its own change;
-deleting either is equally defensible. What is not defensible is leaving tested code that nothing
-calls while a requirement claims the behaviour ships — FR-20 and FR-18.2 should move to PARTIAL in
-the traceability matrix until one or the other happens.
+**PROD-2 and PROD-4 were decisions, not patches — and the decision taken was to wire them
+(2026-08-23).** `OfflineQueue` and `IncrementalScanService` were both fully implemented, fully
+tested, and called by nothing; the choice was wire-or-delete. Both are now wired:
+
+- **PROD-2 / FR-20** — `offlineQueueHandlers.ts` registers replay handlers for NVD delta sync and
+  CISA KEV sync at bootstrap (`main.tsx`); `Settings.tsx` queues those two operations when offline
+  instead of failing, and the existing `OfflineIndicator` / `useSyncNotifications` render the real
+  queue and the replay result on reconnect.
+- **PROD-4 / FR-18.2** — `useProjectScan.handleScan` diffs the current components against a
+  session-scoped snapshot via `IncrementalScanService` and rescans only what changed, EXCEPT when
+  the vulnerability database changed since the last scan (`shouldForceFullRescan`), which forces a
+  full rescan so newly published CVEs against unchanged components are still found — closing the
+  correctness hazard the original finding warned about. `mergeIncrementalScanResults` folds the
+  partial results back in without losing a CVE's link to an unchanged component.
+
+Both moved PARTIAL → DONE in the traceability matrix. Every wiring carries a mutation-checkable
+test (handler routing, the offline decision, the DB-change full-rescan trigger, and the
+scan-only-what-changed / preserve-prior-findings behaviour).
 
 **PROD-5** is a correctness bug whose safety consequence is currently masked: unknown reachability
 reports `reachable: false`, but the confidence gate downstream stops that becoming an

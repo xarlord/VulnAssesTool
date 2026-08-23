@@ -102,6 +102,14 @@ export interface Project {
   /** SPDX license ids the user has approved for this project — the license
    * compliance scanner treats these as 'allowed', overriding category rules. */
   allowedLicenses?: string[]
+  /** Components as they were at the last scan, used to diff for incremental scanning
+   * (FR-18.1). Session-scoped: stripped from persisted state (like `components`), so the
+   * first scan after a reload safely falls back to a full scan. */
+  lastScannedComponents?: Component[]
+  /** Fingerprint of the vulnerability database at the last scan. When it changes, the next
+   * scan is forced to be full so newly published CVEs against unchanged components are found
+   * (FR-18.2). See `computeDbFingerprint`. */
+  lastScannedDbFingerprint?: string
 }
 
 export interface SbomFile {
