@@ -59,6 +59,17 @@ describe('deriveSearchTiers', () => {
     expect(tiers[1].confidence).toBe('name-only')
   })
 
+  // Round-4 review finding: startsWith('cpe:') also admits the CPE 2.2 form (cpe:/a:vendor:...),
+  // whose colon segments are shifted one slot from 2.3. The old hand-slice read parts[3]/parts[4]
+  // and so searched `<product>:<version>` as if it were `<vendor>:<product>`. Parsing via the
+  // shared cpeFields helper handles both layouts.
+  it('parses a CPE 2.2 URI with the correct vendor/product, not the 2.3 field offsets', () => {
+    expect(deriveSearchTiers('cpe:/a:apache:struts:2.5.10')).toEqual([
+      { terms: ['apache:struts'], confidence: 'cpe-estimated' },
+      { terms: ['struts'], confidence: 'name-only' },
+    ])
+  })
+
   it('yields no tiers for a CPE whose product is a wildcard (would match everything)', () => {
     expect(deriveSearchTiers('cpe:2.3:a:apache:*:*:*:*:*:*:*:*:*')).toEqual([])
   })

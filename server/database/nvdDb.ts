@@ -995,10 +995,11 @@ export class NvdDatabase {
   /**
    * Candidate rows for range matching: same part/vendor/product as the query CPE,
    * carrying at least one version bound. Scoped via an index-usable cpe23_uri
-   * prefix (`cpe:2.3:part:vendor:product:`) rather than the cpe_product column —
-   * insertCPEMatches (the sync insert path) leaves cpe_product NULL, so scoping by
-   * it would miss freshly-synced rows; the cpe23_uri prefix is always populated
-   * and still uses idx_cpe_matches_cpe23_uri (no leading wildcard).
+   * prefix (`cpe:2.3:part:vendor:product:`) rather than the cpe_product column.
+   * (Both insert paths now populate cpe_product — see cpeFields.ts — but the
+   * cpe23_uri prefix pins part+vendor+product together in one ordered range scan
+   * on idx_cpe_matches_cpe23_uri, which the single cpe_product column cannot, so
+   * the prefix remains the right scoping key.)
    */
   private searchVersionRangeCandidates(parsed: {
     part: string

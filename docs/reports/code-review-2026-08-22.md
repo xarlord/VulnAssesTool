@@ -63,6 +63,26 @@ Round three found no defect in the round-two _behaviour_ — the residue was dea
 test, and an unjustified pattern. That is the signal the loop is converging rather than the review
 running out of patience.
 
+### Fourth round — an independent adversarial pass
+
+A fresh reviewer (no memory of the earlier rounds) read the whole code diff against the seven
+highest-value areas and tried to break each. It cleared six — `assertRegistryImageRef` (no
+path or scheme slips through, no legitimate ref is rejected), the `cpeFields` INSERT alignment,
+the confidence sort, the tar detection, the KEV guards, the backup gate and the badge — and
+found **one** substantiable defect, low severity:
+
+| Finding                                                                                                                                                                                                                                                                               | Resolution                                                                                                                                                                                             |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `deriveSearchTiers` hand-sliced `split(':')[3..4]` on the 2.3 assumption, but `startsWith('cpe:')` also admits the CPE **2.2** form (`cpe:/a:vendor:product:…`), whose segments are shifted one slot — so a 2.2 CPE searched `<product>:<version>` as if it were `<vendor>:<product>` | Parse through the shared `parseCpeFields` helper, which already knows both layouts and is the same parser the importer uses, so they cannot drift. Test added; mutation-checked against the hand-slice |
+
+It also flagged a now-stale comment in `nvdDb.ts` (claiming the sync insert leaves `cpe_product`
+NULL — no longer true after F5) — corrected in place.
+
+Four rounds in, an independent reviewer found a single low-severity edge case in a code path that
+real CycloneDX input rarely exercises, and no behavioural defect in anything the previous three
+rounds touched. That is convergence: the review is now finding the seams between correct pieces,
+not broken pieces.
+
 ## Resolution status
 
 Updated as fixes landed on `fix/review-findings`. Every fix ships with the test that would have

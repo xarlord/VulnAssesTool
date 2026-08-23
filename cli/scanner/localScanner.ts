@@ -20,6 +20,7 @@ import type {
 } from '../../src/renderer/lib/database/hybridScanner.js'
 import type { CVEWithDetails } from '../../server/database/types.js'
 import { NvdDatabase } from '../../server/database/nvdDb.js'
+import { parseCpeFields } from '../../server/database/cpeFields.js'
 import { config, initializePaths } from '../../server/config.js'
 import { suggestCPEs } from '../../src/renderer/lib/utils/cpeUtils.js'
 
@@ -149,10 +150,15 @@ export function deriveSearchTiers(identifier: string, declaredCpe?: string): Sea
   }
 
   if (identifier.startsWith('cpe:')) {
-    // cpe:2.3:part:vendor:product:version:...
-    const parts = identifier.split(':')
-    const vendor = sanitizeTerm(parts[3])
-    const product = sanitizeTerm(parts[4])
+    // Parse via the shared cpeFields helper rather than slicing `split(':')` by hand. The old
+    // hand-slice read parts[3]/parts[4] on the assumption of the 2.3 layout
+    // (`cpe:2.3:part:vendor:product`), but `startsWith('cpe:')` also admits the 2.2 form
+    // (`cpe:/a:vendor:product:version`), whose colon segments are shifted by one — so a 2.2 CPE
+    // searched for `<product>:<version>` as if it were `<vendor>:<product>`. parseCpeFields knows
+    // both layouts and is the same parser the importer uses, so they cannot drift.
+    const { cpe_vendor: cpeVendor, cpe_product: cpeProduct } = parseCpeFields(identifier)
+    const vendor = sanitizeTerm(cpeVendor ?? undefined)
+    const product = sanitizeTerm(cpeProduct ?? undefined)
     const tiers: SearchTier[] = []
     // Specific tier first; the broad bare-product term is a lower tier reached
     // only if vendor:product finds nothing (avoids cross-vendor over-matching).
