@@ -1183,3 +1183,80 @@ describe('NvdDataImporter — NVD API 2.0 cpeMatch shape', () => {
     expect(count.c).toBe(0)
   })
 })
+
+// Re-review finding F5. cpe_matches carries four indexed columns (cpe_part/vendor/product/version)
+// that back cpeSearch's fast product path; migration 10 backfills them. Neither INSERT path wrote
+// them, and BOTH delete the CVE's rows before re-inserting — so an incremental sync did not merely
+// skip new rows, it ERASED the backfill for every CVE it touched, silently dropping those rows off
+// the indexed path.
+describe('NvdDataImporter — indexed CPE columns survive a re-sync (F5)', () => {
+  let importer3: NvdDataImporter
+
+  beforeEach(() => {
+    db = createTestDatabase()
+    importer3 = createNvdDataImporter(db)
+  })
+
+  afterEach(() => {
+    if (db) db.close()
+  })
+
+  const cve = {
+    ...sampleCve,
+    id: 'CVE-2024-IDX01',
+    configurations: [
+      {
+        operator: 'OR',
+        nodes: [
+          {
+            operator: 'OR',
+            cpeMatch: [{ vulnerable: true, criteria: 'cpe:2.3:a:apache:commons_text:1.9:*:*:*:*:*:*:*' }],
+          },
+        ],
+      },
+    ],
+  }
+
+  function row(): Record<string, unknown> | undefined {
+    return db.prepare('SELECT * FROM cpe_matches WHERE cve_id = ?').get('CVE-2024-IDX01') as
+      | Record<string, unknown>
+      | undefined
+  }
+
+  it('populates the indexed columns on first import', async () => {
+    expect((await importer3.importCves([cve])).success).toBe(true)
+
+    const r = row()
+    expect(r?.cpe_part).toBe('a')
+    expect(r?.cpe_vendor).toBe('apache')
+    // The underscore must survive: sanitizeTerm used to strip it, and 68.7% of real cpe_product
+    // values contain one.
+    expect(r?.cpe_product).toBe('commons_text')
+    expect(r?.cpe_version).toBe('1.9')
+  })
+
+  it('still has them after a second import of the same CVE (the erasure case)', async () => {
+    await importer3.importCves([cve])
+    // Simulate migration 10 having backfilled, then an incremental sync touching the CVE again.
+    await importer3.importCves([cve], { updateExisting: true })
+
+    const r = row()
+    expect(r?.cpe_vendor).toBe('apache')
+    expect(r?.cpe_product).toBe('commons_text')
+  })
+
+  it('stores an unparseable URI rather than dropping it, with null fields', async () => {
+    const odd = {
+      ...sampleCve,
+      id: 'CVE-2024-IDX02',
+      configurations: [
+        { operator: 'OR', nodes: [{ operator: 'OR', cpeMatch: [{ vulnerable: true, criteria: 'not-a-cpe' }] }] },
+      ],
+    }
+    expect((await importer3.importCves([odd])).success).toBe(true)
+
+    const r = db.prepare('SELECT * FROM cpe_matches WHERE cve_id = ?').get('CVE-2024-IDX02') as Record<string, unknown>
+    expect(r.cpe23_uri).toBe('not-a-cpe')
+    expect(r.cpe_product).toBeNull()
+  })
+})

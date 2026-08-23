@@ -121,6 +121,27 @@ describe('assertRegistryImageRef (SEC-1)', () => {
   // names collapsed onto real scheme names — `files` -> `file`, `dirx` -> `dir`, `sbomx` ->
   // `sbom`, `attestations` -> `attestation` — and were refused as filesystem sources. Every
   // original test input happened to contain a colon, so none of them caught it.
+  // Regression for the re-review of the SEC-1 fix: a path-shaped value with NO scheme still
+  // reached Syft, which auto-detects a bare path as a dir/file source. Reproduced against the real
+  // Syft: imageRef='<host dir>' returned an SBOM of that directory.
+  it('rejects a scheme-less filesystem path (the residual SEC-1 bypass)', () => {
+    for (const ref of [
+      '/etc',
+      '/etc/passwd',
+      'C:/Users',
+      'C:\\Users',
+      'C:Users',
+      '.',
+      './secrets',
+      '../../etc',
+      '~/',
+      '~/.ssh',
+      '\\\\server\\share',
+    ]) {
+      expect(() => assertRegistryImageRef(ref), ref).toThrow(/filesystem path/i)
+    }
+  })
+
   it('does not mistake a colon-less image name for a scheme', () => {
     for (const ref of ['files', 'dirx', 'sbomx', 'attestations', 'file', 'dir']) {
       expect(() => assertRegistryImageRef(ref), ref).not.toThrow()

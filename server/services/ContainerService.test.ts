@@ -1315,6 +1315,43 @@ describe('ContainerService.extractTar surfaces path traversal (SEC-3)', () => {
     expect(logged).toMatch(/escapes the extraction directory/)
   })
 
+  // Re-review finding F6: two of the original patterns were wrong. `Removing leading` is emitted
+  // when tar STRIPS a prefix and exits 0, so it never reaches this catch block at all; and
+  // `Skipping to next header` is ordinary archive corruption, which turned a truncated layer into
+  // a SECURITY line. Corruption must stay quiet or the signal is worthless.
+  it('does not report ordinary archive corruption as a security event', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    execState.handlers.set('tar', () => {
+      throw new Error(['tar: Skipping to next header', 'tar: Exiting with failure status'].join('\n'))
+    })
+    const svc = new ContainerService() as unknown as PrivateService
+
+    await expect(
+      svc.extractTar(path.join(os.tmpdir(), 'corrupt', 'layer.tar'), path.join(os.tmpdir(), 'dest3'), {
+        tolerateErrors: true,
+      }),
+    ).resolves.toBeUndefined()
+
+    expect(consoleError.mock.calls.map((c) => String(c[0])).join('\n')).not.toMatch(/SECURITY/)
+  })
+
+  // The dots were unescaped, so /contains '..'/ matched any two characters between the quotes.
+  it('does not fire on an unrelated quoted two-character message', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    execState.handlers.set('tar', () => {
+      throw new Error(`tar: member contains 'ab' which is fine`)
+    })
+    const svc = new ContainerService() as unknown as PrivateService
+
+    await expect(
+      svc.extractTar(path.join(os.tmpdir(), 'ok2', 'layer.tar'), path.join(os.tmpdir(), 'dest4'), {
+        tolerateErrors: true,
+      }),
+    ).resolves.toBeUndefined()
+
+    expect(consoleError.mock.calls.map((c) => String(c[0])).join('\n')).not.toMatch(/SECURITY/)
+  })
+
   it('stays quiet for ordinary symlink noise, so the signal is not diluted', async () => {
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
     execState.handlers.set('tar', () => {

@@ -471,3 +471,37 @@ describe('a declared CPE leads the ladder (live-scan defect)', () => {
     expect(deriveSearchTiers(PURL, 'not-a-cpe')).toEqual(deriveSearchTiers(PURL))
   })
 })
+
+// Re-review finding F4. The merged ladder was concatenated by SOURCE — all the declared CPE's
+// tiers, then all the purl's — so the CPE's broad bare-product (`name-only`) tier landed ahead of
+// the purl's scoped `cpe-estimated` tier. scanComponent stops at the first tier that matches, so a
+// wrong or obsolete declared vendor produced noisier results at LOWER confidence than the purl
+// alone would have. Ordering by confidence keeps the declared CPE's precedence without letting it
+// jump a band.
+describe('merged search tiers are ordered by confidence, not by source (F4)', () => {
+  const PURL = 'pkg:npm/lodash@4.17.21'
+  const CPE = 'cpe:2.3:a:obsolete_vendor:lodash:4.17.21:*:*:*:*:*:*:*'
+
+  it('never places a name-only tier before a cpe-estimated tier', () => {
+    const tiers = deriveSearchTiers(PURL, CPE)
+    const firstNameOnly = tiers.findIndex((t) => t.confidence === 'name-only')
+    const lastEstimated = tiers.map((t) => t.confidence).lastIndexOf('cpe-estimated')
+    if (firstNameOnly !== -1 && lastEstimated !== -1) {
+      expect(firstNameOnly).toBeGreaterThan(lastEstimated)
+    }
+  })
+
+  it('keeps the declared CPE ahead of the purl within the same confidence band', () => {
+    const tiers = deriveSearchTiers(PURL, CPE)
+    const estimated = tiers.filter((t) => t.confidence === 'cpe-estimated')
+    // Declared CPE's vendor:product must still be consulted first — that is the whole point of
+    // preferring it — it simply cannot outrank a higher-confidence purl tier.
+    expect(estimated[0].terms).toEqual(['obsolete_vendor:lodash'])
+  })
+
+  it('still contains every term from both sources', () => {
+    const all = deriveSearchTiers(PURL, CPE).flatMap((t) => t.terms)
+    expect(all).toContain('obsolete_vendor:lodash')
+    expect(all).toContain('lodash')
+  })
+})

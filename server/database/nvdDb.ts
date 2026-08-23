@@ -5,6 +5,7 @@
  */
 
 import BetterSqlite3 from 'better-sqlite3'
+import { parseCpeFields } from './cpeFields.js'
 import { promises as fs } from 'node:fs'
 import { statSync } from 'node:fs'
 import path from 'node:path'
@@ -541,14 +542,33 @@ export class NvdDatabase {
     const db = this.db
 
     const del = db.prepare('DELETE FROM cpe_matches WHERE cve_id = ?')
-    const stmt = db.prepare(`
-      INSERT INTO cpe_matches (
-        cve_id, cpe23_uri, vulnerable,
-        version_start_including, version_start_excluding,
-        version_end_including, version_end_excluding
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `)
+    // Also write the indexed cpe_part/vendor/product/version columns when they exist. This path
+    // DELETEs the CVE's rows and re-inserts, so leaving them NULL erased migration 10's backfill
+    // for every CVE a sync touched, dropping it off cpeSearch's indexed product path.
+    //
+    // Gated on hasCpeProductColumn(): those columns are added by the v2 migration, and this class
+    // also serves older/seed databases created before it (its own currentVersion<1 bootstrap does
+    // not create them). Writing them unconditionally made insertCPEMatches throw on exactly those
+    // databases.
+    const indexed = this.hasCpeProductColumn()
+    const stmt = indexed
+      ? db.prepare(`
+          INSERT INTO cpe_matches (
+            cve_id, cpe23_uri, vulnerable,
+            version_start_including, version_start_excluding,
+            version_end_including, version_end_excluding,
+            cpe_part, cpe_vendor, cpe_product, cpe_version
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+      : db.prepare(`
+          INSERT INTO cpe_matches (
+            cve_id, cpe23_uri, vulnerable,
+            version_start_including, version_start_excluding,
+            version_end_including, version_end_excluding
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `)
 
     // Atomic: delete + all inserts commit together, so a mid-loop failure can never
     // leave a CVE with its old matches deleted and only some new ones written. Also
@@ -556,15 +576,22 @@ export class NvdDatabase {
     const replaceAll = db.transaction((rows: CPEMatch[]) => {
       del.run(cveId)
       for (const match of rows) {
-        stmt.run(
+        const uri = match.cpe23_uri ?? match.cpe_text
+        const base = [
           cveId,
-          match.cpe23_uri ?? match.cpe_text,
+          uri,
           match.vulnerable ? 1 : 0,
           match.version_start_including ?? null,
           match.version_start_excluding ?? null,
           match.version_end_including ?? null,
           match.version_end_excluding ?? null,
-        )
+        ]
+        if (indexed) {
+          const f = parseCpeFields(uri)
+          stmt.run(...base, f.cpe_part, f.cpe_vendor, f.cpe_product, f.cpe_version)
+        } else {
+          stmt.run(...base)
+        }
       }
     })
     replaceAll(matches)

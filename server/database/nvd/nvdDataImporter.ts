@@ -11,8 +11,15 @@
 
 import Database from 'better-sqlite3'
 import type { NvdCveV2 } from './nvdApiV2Client.js'
+import { parseCpeFields } from '../cpeFields.js'
 
 type BetterDb = InstanceType<typeof Database>
+
+/** The four indexed CPE columns, in the order the INSERT below binds them. */
+function cpeFieldValues(uri: string): [string | null, string | null, string | null, string | null] {
+  const f = parseCpeFields(uri)
+  return [f.cpe_part, f.cpe_vendor, f.cpe_product, f.cpe_version]
+}
 
 /**
  * Import progress information
@@ -618,12 +625,17 @@ export class NvdDataImporter {
 
     if (matches.length === 0) return
 
+    // Populate the indexed cpe_part/vendor/product/version columns too. This DELETEs the CVE's
+    // rows and re-inserts, so omitting them did not merely skip new rows — it ERASED migration 10's
+    // backfill for every CVE an incremental sync touched, dropping them off the indexed product
+    // path that cpeSearch relies on.
     const stmt = this.db.prepare(`
       INSERT INTO cpe_matches (
         cve_id, cpe23_uri, vulnerable,
         version_start_including, version_start_excluding,
-        version_end_including, version_end_excluding
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        version_end_including, version_end_excluding,
+        cpe_part, cpe_vendor, cpe_product, cpe_version
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
 
     for (const match of matches) {
@@ -635,6 +647,7 @@ export class NvdDataImporter {
         match.version_start_excluding,
         match.version_end_including,
         match.version_end_excluding,
+        ...cpeFieldValues(match.cpe23_uri),
       )
     }
   }

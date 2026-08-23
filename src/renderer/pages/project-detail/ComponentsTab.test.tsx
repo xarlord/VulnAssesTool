@@ -473,3 +473,40 @@ describe('ComponentsTab CPE provenance badge (FR-19)', () => {
     expect(screen.getByText('No CPE')).toBeInTheDocument()
   })
 })
+
+// Re-review finding F7. Fixing the badge alone left the matched-CPE string below it hard-coded to
+// text-green-600, so an auto-selected guess showed a yellow "CPE Estimated" badge next to a green
+// CPE. The string is the value actually used for matching, so it is the more important of the two
+// to get right.
+describe('ComponentsTab matched-CPE string matches the badge provenance (F7)', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    vi.clearAllMocks()
+  })
+
+  const DECLARED = 'cpe:2.3:a:apache:struts:2.5.10:*:*:*:*:*:*:*'
+  const GUESSED = 'cpe:2.3:a:guessed:vendor:1.0:*:*:*:*:*:*:*'
+
+  it('renders a declared CPE in green', () => {
+    const component = makeComponent({ id: 'c-d', name: 'declared', cpe: DECLARED, hasMissingCpe: false })
+    render(<ComponentsTab project={makeProject([component])} onComponentClick={vi.fn()} />)
+
+    expect(screen.getByText(DECLARED)).toHaveClass('text-green-600')
+  })
+
+  it('renders an auto-selected estimate in yellow, agreeing with its badge', () => {
+    const component = makeComponent({
+      id: 'c-e',
+      name: 'estimated',
+      cpe: GUESSED,
+      hasMissingCpe: false,
+      suggestedCpes: [{ cpe: GUESSED, confidence: 'high', source: 'pattern' }],
+    } as Partial<Component>)
+    render(<ComponentsTab project={makeProject([component])} onComponentClick={vi.fn()} />)
+
+    expect(screen.getByText('CPE Estimated')).toBeInTheDocument()
+    // The contradiction this fixes: yellow badge, green CPE.
+    expect(screen.getByText(GUESSED)).toHaveClass('text-yellow-600')
+    expect(screen.getByText(GUESSED)).not.toHaveClass('text-green-600')
+  })
+})

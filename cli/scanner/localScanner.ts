@@ -136,7 +136,16 @@ export function deriveSearchTiers(identifier: string, declaredCpe?: string): Sea
   // on struts2-core 2.5.10: 1 finding / 0 KEV / CVE-2017-5638 missed via the purl, against
   // 91 findings / 8 KEV / found via the declared CPE.
   if (declaredCpe && declaredCpe.startsWith('cpe:') && !identifier.startsWith('cpe:')) {
-    return [...deriveSearchTiers(declaredCpe), ...deriveSearchTiers(identifier)]
+    // Order the merged ladder by CONFIDENCE, not by source. Concatenating the CPE's tiers ahead of
+    // the purl's put the CPE's broad bare-product (`name-only`) tier before the purl's scoped
+    // `cpe-estimated` tier — and scanComponent stops at the first tier that hits, so a wrong or
+    // obsolete declared vendor produced noisier results at LOWER confidence than the purl would
+    // have given. Declared CPE still leads within a confidence band, which is the intended
+    // precedence; it just cannot jump the band.
+    const merged = [...deriveSearchTiers(declaredCpe), ...deriveSearchTiers(identifier)]
+    const rank: Record<MatchConfidence, number> = { 'cpe-exact': 0, 'cpe-estimated': 1, 'name-only': 2 }
+    // Stable sort keeps declared-CPE first among equals (Array.prototype.sort is stable in ES2019+).
+    return merged.sort((a, b) => (rank[a.confidence] ?? 99) - (rank[b.confidence] ?? 99))
   }
 
   if (identifier.startsWith('cpe:')) {
@@ -221,36 +230,35 @@ export class LocalScanner implements ScannerInstance {
         `NVD database at ${this.dbPath} is empty. Sync CVE data before scanning.`,
       )
     }
-    this.warnIfVersionBlind()
+    this.warnVersionMatchingUnavailable()
   }
 
   /**
-   * Warn when the catalog carries no CPE version bounds at all.
+   * Warn that findings are not filtered by component version.
    *
-   * A `cpe:2.3:a:apache:log4j:*` row is only meaningful alongside its
-   * versionStartIncluding/versionEndExcluding; without them it reads as "every version of log4j".
-   * A real 3,017,128-row catalog was measured with **zero** rows carrying any bound, which is why
-   * a patched log4j 2.17.2 came back flagged for Log4Shell and OpenSSL 3.0.0 for 2003-era CVEs.
-   * The range matcher (`isVersionInRange`) is correct and simply has nothing to work with.
+   * This is unconditional, and that is deliberate. An earlier version only warned when the
+   * catalog had no version bounds, which implied a re-import would make results version-accurate.
+   * It would not: `deriveSearchTiers` reduces every component to a `vendor:product` term, so the
+   * value reaching `searchCVEsByCPE` never carries a version. Its literal branch has no version
+   * predicate, and its range branch is gated behind `parseCpeForRange`, which returns null for
+   * anything that is not a full CPE with a concrete version. So `isVersionInRange` is never
+   * consulted on this path whatever the data holds — a patched log4j 2.17.2 is still reported for
+   * Log4Shell after a perfect re-import.
    *
-   * Root cause is fixed in nvdDataImporter (it read the API 1.0 field name), but existing
-   * databases stay version-blind until re-imported — so say so rather than presenting unfiltered
-   * results as if they were filtered.
+   * Dropping the data probe also removes a ~3M-row full scan (no index covers those four
+   * columns) that ran on every initialize() and, in the all-NULL case, had to read every row to
+   * prove the negative.
+   *
+   * Version-accurate matching needs the version-bearing CPE carried through the tier ladder;
+   * until then the honest thing is to say so every time rather than conditionally.
    */
-  private warnIfVersionBlind(): void {
-    try {
-      if (!this.db.hasAnyCpeVersionBounds()) {
-        console.warn(
-          '[scan] WARNING: this NVD database contains no CPE version ranges, so findings are NOT ' +
-            'filtered by component version — expect false positives on patched versions. ' +
-            'Re-import the catalog to populate them.',
-        )
-      }
-    } catch {
-      // A schema without the bounds columns is old, not broken; scanning still works.
-    }
+  private warnVersionMatchingUnavailable(): void {
+    console.warn(
+      '[scan] WARNING: findings are NOT filtered by component version — matching is by ' +
+        'vendor/product only, so a patched version can still be reported. Treat results as ' +
+        'candidates to triage, not as confirmed vulnerabilities.',
+    )
   }
-
   async scanComponent(
     identifier: string,
     options?: { preferLocal?: boolean; declaredCpe?: string },

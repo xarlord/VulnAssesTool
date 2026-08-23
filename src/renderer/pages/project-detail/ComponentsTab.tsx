@@ -392,8 +392,17 @@ export function ComponentsTab({ project, onComponentClick }: ComponentsTabProps)
                                   {component.cpe ? (
                                     <>
                                       <span>•</span>
+                                      {/*
+                                        Colour by provenance, matching the badge above. Fixing the
+                                        badge alone left this string green for an auto-selected
+                                        guess, so a yellow "CPE Estimated" badge sat next to a
+                                        green CPE — the contradiction pointed the wrong way, since
+                                        this is the value actually used for matching.
+                                      */}
                                       <span
-                                        className="font-mono text-xs text-green-600"
+                                        className={`font-mono text-xs ${
+                                          component.suggestedCpes?.length ? 'text-yellow-600' : 'text-green-600'
+                                        }`}
                                         title={t('componentCard.matchedCpe.title')}
                                       >
                                         {component.cpe}

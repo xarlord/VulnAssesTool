@@ -15,10 +15,16 @@ import type { ContainerRuntime, ContainerPackage } from '../types/container.js'
 const execFileAsync = promisify(execFile)
 
 /**
- * Patterns both GNU tar and bsdtar use when they REFUSE a member whose path escapes the
- * destination — `../` components or an absolute path.
+ * Patterns tar uses when it REFUSES a member whose path escapes the destination.
+ *
+ * Only refusals belong here, and only ones that reach the catch block.
+ *   - `Removing leading` was dropped: tar STRIPS the prefix and exits 0, so it never reaches the
+ *     catch this runs from — it was dead, and it is not a refusal either.
+ *   - `Skipping to next header` was dropped: that is ordinary archive corruption, so it turned a
+ *     truncated layer into a SECURITY line and diluted the signal.
+ *   - the dots in `contains '..'` are escaped; unescaped they matched any two characters.
  */
-const TAR_TRAVERSAL_PATTERNS = [/contains '..'/i, /Removing leading/i, /Skipping to next header/i, /Path traversal/i]
+const TAR_TRAVERSAL_PATTERNS = [/contains '\.\.'/i, /Path traversal/i, /Cannot extract through symlink/i]
 
 /**
  * Surface a hostile archive member instead of losing it in the noise.

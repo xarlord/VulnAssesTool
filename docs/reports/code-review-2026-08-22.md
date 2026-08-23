@@ -13,6 +13,42 @@ Findings are grouped by kind and ordered by severity within each group.
 
 ---
 
+## Second review round — findings against the first round of fixes
+
+A second review was run over the fix branch itself. It produced 7 findings, **five of them
+defects in the fixes from round one**. That is the argument for looping rather than reviewing
+once: a fix is new code, and new code has not been reviewed.
+
+All 7 were re-verified against the source before being acted on, and F1 was reproduced against
+the real Syft binary.
+
+| ID  | Severity | Finding                                                                                                                                                                                                                                                                          | Resolution                                                                                                                                                           |
+| --- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| F1  | **HIGH** | The SEC-1 guard only blocked _explicit_ schemes. A scheme-less path (`/etc`, `C:/Users`, `.`, `~/`) has no colon, passed the guard, and Syft auto-detects a bare path as a `dir` source — so the `SBOM_LOCAL_SCAN_ROOT` bypass was still open. **Reproduced against real Syft.** | Path-shaped values rejected before the scheme check. Re-verified: bare path and `dir:` both refused, `nginx:latest` still reaches Syft                               |
+| F5  | MED      | Both `cpe_matches` writers omitted the indexed `cpe_part/vendor/product/version` columns, and both DELETE before re-inserting — so an incremental sync **erased migration 10’s backfill** for every CVE it touched                                                               | New shared `cpeFields.ts` (lifted verbatim from the migration so they cannot drift); both writers populate it. `nvdDb` gates on column presence for pre-v2 databases |
+| F2  | MED      | The version-blind warning implied a re-import would fix version accuracy. It would not: tiers reduce every component to `vendor:product`, so `parseCpeForRange` never sees a version and `isVersionInRange` is never consulted on this path                                      | Warning is now unconditional and states the real limitation — matching is vendor/product only                                                                        |
+| F3  | MED      | `hasAnyCpeVersionBounds` had no covering index and, in the all-NULL case, full-scanned ~3M rows on every `initialize()` to prove a negative                                                                                                                                      | Deleted along with the conditional warning                                                                                                                           |
+| F4  | MED      | Merged tiers were concatenated by **source**, so the declared CPE’s broad `name-only` tier preceded the purl’s scoped `cpe-estimated` tier; the ladder stops at the first hit, so a wrong declared vendor gave noisier results at _lower_ confidence                             | Merged tiers sorted by confidence (stable, so declared CPE still leads within a band). The false "purl still contributes" comment corrected                          |
+| F6  | LOW      | Of four tar patterns: `Removing leading` is emitted on a **successful** exit so never reached the catch (dead); `Skipping to next header` is ordinary corruption (false SECURITY alarm); and the dots in `contains '..'` were unescaped                                          | Reduced to three real refusal patterns with the dots escaped                                                                                                         |
+| F7  | LOW      | The badge fix stopped at the badge — the matched-CPE string below still rendered an auto-selected guess in green, so a yellow badge sat beside green text                                                                                                                        | Colour derived from provenance, matching the badge                                                                                                                   |
+
+### Cost of getting F5 wrong the first time
+
+Populating those columns unconditionally broke 15 tests: the parsed columns are added by the v2
+migration, and `NvdDatabase` also serves older/seed databases whose own bootstrap never creates
+them. The class already had a `hasCpeProductColumn()` lazy probe for exactly this case — the fix
+now uses it. Caught by the full suite, not by the targeted runs.
+
+### Correction to a previously reported number
+
+Round one reported the matching fixes taking a real-catalog scan from **75s to 10s**. That figure
+does not survive re-measurement: against the 2.9 GB database the same scan runs ~98s cold and
+~30s warm, so the earlier pair was measuring OS page-cache state as much as query count. **The
+timing claim is withdrawn.** The finding counts it accompanied are deterministic and stand
+(413 → 349 findings, 8 → 12 KEV, CVE-2017-5638 and Text4Shell recovered).
+
+---
+
 ## Resolution status
 
 Updated as fixes landed on `fix/review-findings`. Every fix ships with the test that would have

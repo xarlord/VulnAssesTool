@@ -91,6 +91,28 @@ export function assertRegistryImageRef(imageRef: string): void {
   // `sbomx` and `attestations` collapsed onto real scheme names and were rejected as filesystem
   // sources. Found by re-reading this guard after writing it; the original tests all used inputs
   // containing a colon, so none of them caught it.
+  // A path-shaped value with NO scheme still bypasses the guard, because Syft auto-detects a bare
+  // path as a `dir`/`file` source. `dir:C:\Users` was the obvious form, but `C:/Users`, `/etc`,
+  // `.`, `./x`, `../x` and `~/x` all reach the same place with no colon to key off. A registry
+  // reference never begins with any of these, so rejecting them costs no legitimate input.
+  //   - leading '/' or '\'  → POSIX absolute or UNC
+  //   - leading '.'         → '.', './x', '../x'
+  //   - leading '~'         → home-relative
+  //   - '<letter>:' → Windows drive, with or without a separator (`C:\x`, `C:/x`, `C:x`). A single
+  //     letter followed by a colon is only ever a drive; an image name is never one character.
+  if (/^[/\\.~]/.test(value) || /^[A-Za-z]:/.test(value)) {
+    throw new SyftError(
+      `Image reference looks like a filesystem path (${imageRef}). ` +
+        'Use the local-path input instead, which is confined to SBOM_LOCAL_SCAN_ROOT.',
+      'scan_failed',
+    )
+  }
+
+  // An explicit Syft filesystem scheme is the same bypass in named form. A scheme exists only when
+  // a colon precedes the first '/' — otherwise the colon is a tag or a registry port
+  // (`nginx:latest`, `host:5000/repo`). Index rather than `slice(0, indexOf(':'))`: with no colon
+  // indexOf returns -1 and slice(0, -1) would drop the last character, collapsing bare names like
+  // `files`/`sbomx` onto real scheme names.
   const colon = value.indexOf(':')
   const slash = value.indexOf('/')
   const hasScheme = colon > 0 && (slash === -1 || colon < slash)

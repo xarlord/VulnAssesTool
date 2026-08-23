@@ -679,9 +679,24 @@ describe('vulnCache', () => {
     })
 
     it('should handle edge case of exactly TTL hours', () => {
-      const lastRefresh = new Date(Date.now() - 24 * 60 * 60 * 1000) // Exactly 24 hours ago
-      // Note: The function uses > not >=, so exactly at TTL is not stale
-      expect(isVulnDataStale(lastRefresh, 24)).toBe(false)
+      // The clock must be frozen for "exactly" to mean exactly. Reading Date.now() here and again
+      // inside isVulnDataStale leaves elapsed = 24h + ε, and the function uses `>`, so any ε at all
+      // flips the result to stale. On an idle machine ε is sub-millisecond and it passed; under
+      // full-suite load it did not. That made this a clock race, not a boundary assertion — which
+      // is the one thing the test exists to check.
+      vi.useFakeTimers()
+      try {
+        vi.setSystemTime(new Date('2026-01-02T00:00:00.000Z'))
+        const lastRefresh = new Date(Date.now() - 24 * 60 * 60 * 1000) // Exactly 24 hours ago
+        // Note: The function uses > not >=, so exactly at TTL is not stale
+        expect(isVulnDataStale(lastRefresh, 24)).toBe(false)
+
+        // And one millisecond past the boundary must be stale, which pins the comparison direction
+        // rather than just the equality case.
+        expect(isVulnDataStale(new Date(Date.now() - (24 * 60 * 60 * 1000 + 1)), 24)).toBe(true)
+      } finally {
+        vi.useRealTimers()
+      }
     })
 
     it('should work with Date string', () => {
