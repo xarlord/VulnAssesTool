@@ -192,6 +192,84 @@ describe('LocalScanner fixed-version scoping (H19)', () => {
   })
 })
 
+describe('LocalScanner version-range filtering (FR-03.1 — the Log4Shell unblock)', () => {
+  // One CVE that is Log4Shell-shaped: apache:log4j vulnerable in [2.0, 2.15.0).
+  function seedLog4Shell(dbPath: string): void {
+    const seed = new Database(dbPath)
+    seed.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)')
+    runMigrations(seed, 0)
+    seed
+      .prepare(
+        `INSERT INTO cves (id, description, cvss_score, severity, published_at, modified_at, source)
+         VALUES (?, ?, ?, ?, ?, ?, 'NVD')`,
+      )
+      .run('CVE-2021-44228', 'Log4Shell', 10.0, 'CRITICAL', '2021-12-10T00:00:00Z', '2021-12-14T00:00:00Z')
+    seed
+      .prepare(
+        `INSERT INTO cpe_matches (cve_id, cpe23_uri, vulnerable, version_start_including, version_end_excluding)
+         VALUES (?, ?, 1, ?, ?)`,
+      )
+      .run('CVE-2021-44228', 'cpe:2.3:a:apache:log4j:*:*:*:*:*:*:*:*', '2.0', '2.15.0')
+    seed.close()
+  }
+
+  const declaredCpe = 'cpe:2.3:a:apache:log4j:*:*:*:*:*:*:*:*'
+
+  it('drops Log4Shell for a patched log4j 2.17.2 (the exact defect this unblocks)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vs-vr-patched-'))
+    const dbPath = path.join(dir, 'nvd-data.db')
+    seedLog4Shell(dbPath)
+    const scanner = createLocalScanner(dbPath)
+    try {
+      await scanner.initialize()
+      const result = await scanner.scanComponent('pkg:maven/org.apache.logging.log4j/log4j-core@2.17.2', {
+        declaredCpe,
+      })
+      // 2.17.2 is >= the 2.15.0 fixed version, so the range excludes it — the CVE must be filtered out.
+      expect(result.vulnerabilities.find((v) => v.id === 'CVE-2021-44228')).toBeUndefined()
+    } finally {
+      await scanner.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps Log4Shell for a still-vulnerable log4j 2.14.1', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vs-vr-vuln-'))
+    const dbPath = path.join(dir, 'nvd-data.db')
+    seedLog4Shell(dbPath)
+    const scanner = createLocalScanner(dbPath)
+    try {
+      await scanner.initialize()
+      const result = await scanner.scanComponent('pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1', {
+        declaredCpe,
+      })
+      // 2.14.1 is inside [2.0, 2.15.0) — the finding must survive.
+      expect(result.vulnerabilities.find((v) => v.id === 'CVE-2021-44228')).toBeDefined()
+    } finally {
+      await scanner.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps the finding when the component version is unknown (conservative, no false negative)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vs-vr-nover-'))
+    const dbPath = path.join(dir, 'nvd-data.db')
+    seedLog4Shell(dbPath)
+    const scanner = createLocalScanner(dbPath)
+    try {
+      await scanner.initialize()
+      // No version in the identifier and none in the declared CPE → filtering must not run.
+      const result = await scanner.scanComponent('pkg:maven/org.apache.logging.log4j/log4j-core', {
+        declaredCpe,
+      })
+      expect(result.vulnerabilities.find((v) => v.id === 'CVE-2021-44228')).toBeDefined()
+    } finally {
+      await scanner.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
 describe('cveToVulnerability additional branch coverage', () => {
   // Local copy of the fixture from the 'cveToVulnerability' describe block above (that one
   // is scoped to its own callback), kept in sync in shape so these tests share the same base.
